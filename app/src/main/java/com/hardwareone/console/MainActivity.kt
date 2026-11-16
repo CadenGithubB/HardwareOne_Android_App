@@ -19,6 +19,10 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.LaunchedEffect
@@ -72,6 +76,7 @@ import com.hardwareone.console.ui.ThemePreference
 import com.hardwareone.console.ui.ThemeStore
 import com.hardwareone.console.ui.rememberFoldPosture
 import com.hardwareone.console.ui.theme.HardwareOneTheme
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -88,8 +93,11 @@ class MainActivity : FragmentActivity() {
 
     private val vm: ConsoleViewModel by viewModels()
 
-    /** One auto-login attempt per connection. */
-    private var autoLoginHandled = false
+    /**
+     * The console session ([ConsoleViewModel.consoleSession]) auto-login last ran for: one attempt
+     * per session, however its states were seen (or missed while this activity was stopped).
+     */
+    private var autoLoginSession = NO_AUTO_LOGIN
 
     /** Top-level page (flipped by the header toggle); secondary screens push above it. */
     private var topPage by mutableStateOf(AppPage.DEVICES)
@@ -163,7 +171,7 @@ class MainActivity : FragmentActivity() {
             if (missingPipePermissions(includeNotifications = false).isEmpty()) {
                 action?.invoke()
             } else {
-                PhonePipe.update { it.copy(error = "The pipe needs the Nearby devices permission to advertise to HardwareOne.") }
+                PhonePipe.update { it.copy(error = "The phone link needs the Nearby devices permission to advertise to HardwareOne.") }
             }
         }
 
@@ -333,12 +341,13 @@ class MainActivity : FragmentActivity() {
                         )
                         AppPage.DEVICES -> {
                             val battery by vm.battery.collectAsState()
-                            // Poll battery while connected so the connection card shows it.
+                            // Poll battery while connected so the connection card shows it: a
+                            // fetch once the last one is 2 minutes old (the check itself is local).
                             LaunchedEffect(Unit) {
                                 repeatOnLifecycle(Lifecycle.State.RESUMED) {
                                     while (true) {
-                                        vm.refreshBattery()
-                                        kotlinx.coroutines.delay(6_000)
+                                        vm.refreshBatteryIfDue()
+                                        kotlinx.coroutines.delay(10_000)
                                     }
                                 }
                             }
@@ -506,7 +515,7 @@ class MainActivity : FragmentActivity() {
                                     // in state when the status reply (which gates the page
                                     // render) arrives — the page paints all at once, no pop-in.
                                     // (devices json also fixes the I²C "found" count.)
-                                    vm.refreshBattery()
+                                    vm.refreshBatteryIfDue()
                                     vm.loadI2cDevices(silent = true)
                                     vm.refreshStatus()
                                     kotlinx.coroutines.delay(3_000)
@@ -856,13 +865,24 @@ class MainActivity : FragmentActivity() {
 
                     Screen.BlePipe -> {
                         val pipeState by PhonePipe.state.collectAsState()
+                        val consoleStatus by vm.consoleStatusLine.collectAsState()
+                        val openConsoleOnPipe by vm.openConsoleOnPipe.collectAsState()
                         LaunchedEffect(Unit) { PhonePipe.load(this@MainActivity) }
                         PhonePipeScreen(
                             state = pipeState,
+                            consoleStatus = consoleStatus,
+                            openConsoleOnPipe = openConsoleOnPipe,
+                            onOpenConsoleOnPipeChange = vm::setOpenConsoleOnPipe,
                             onStart = { withPipePermissions { PhonePipe.start(this@MainActivity) } },
                             onStop = { PhonePipe.stop(this@MainActivity) },
+                            onRelayEnabledChange = { on -> PhonePipe.setRelayEnabled(this@MainActivity, on) },
+                            onLinkBackgroundChange = { on -> PhonePipe.setLinkBackground(this@MainActivity, on) },
+                            onRetry = { withPipePermissions { PhonePipe.retry(this@MainActivity) } },
                             onSaveSecret = { secret -> PhonePipe.saveSecret(this@MainActivity, secret) },
+                            // The code's canonical symbols are the secret: the same store path as a passphrase.
+                            onPairWithCode = { code -> PhonePipe.saveSecret(this@MainActivity, code) },
                             onSaveTarget = { url -> PhonePipe.saveTarget(this@MainActivity, url) },
+                            onRemoveTarget = { PhonePipe.removeTarget(this@MainActivity) },
                             onForget = { PhonePipe.forget(this@MainActivity) },
                             onAllowBackground = { requestPipeBatteryExemption() },
                             onExportLog = { exportPipeLog() },
@@ -923,17 +943,40 @@ class MainActivity : FragmentActivity() {
                         },
                     )
                 }
+
+                // The device ended the login on idle expiry while the link stayed up. Offer to log
+                // back in from any page (auto-login runs only once per console session).
+                val reloginOffer by vm.reloginOffer.collectAsState()
+                if (reloginOffer && !showLogin) {
+                    AlertDialog(
+                        onDismissRequest = vm::dismissReloginOffer,
+                        title = { Text("Session expired") },
+                        text = {
+                            Text(
+                                "HardwareOne ended your login after it sat idle. Log in again to keep using the device tools.",
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { vm.dismissReloginOffer(); onLoginButtonClicked() }) { Text("Log in") }
+                        },
+                        dismissButton = { TextButton(onClick = vm::dismissReloginOffer) { Text("Dismiss") } },
+                    )
+                }
             }
         }
 
-        // Auto-login: when the link is ready and the user opted in, prompt + decrypt + log in.
+        // Auto-login: when the link is ready and the user opted in, prompt + decrypt + log in, once
+        // per console session. The session count comes back with the latest value when this
+        // activity starts again, so a session HardwareOne renewed meanwhile (CLOSE 2 or 5 on the
+        // phone link, a re-keyed channel) is not missed, and a conflated Ready -> Ready neither.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                vm.connectionState.collect { state ->
+                combine(vm.connectionState, vm.consoleSession, ::Pair).collect { (state, session) ->
                     when (state) {
-                        is ConnectionState.Ready -> maybeAutoLogin()
-                        is ConnectionState.Disconnected, is ConnectionState.Failed ->
-                            autoLoginHandled = false
+                        is ConnectionState.Ready -> maybeAutoLogin(session)
+                        // A plaintext direct connection starts no channel to count: its end re-arms.
+                        is ConnectionState.Disconnected, is ConnectionState.Failed -> autoLoginSession = NO_AUTO_LOGIN
                         else -> Unit
                     }
                 }
@@ -969,10 +1012,12 @@ class MainActivity : FragmentActivity() {
         ) { authed -> vm.commitCredentials(authed, username, password) }
     }
 
-    private fun maybeAutoLogin() {
-        if (autoLoginHandled) return
+    private fun maybeAutoLogin(session: Long) {
+        if (autoLoginSession == session) return
         if (!vm.autoLogin.value || !vm.hasSavedCredentials.value || vm.authenticated.value) return
-        autoLoginHandled = true
+        // The device refuses every login until its lockout ends; prompting now would only fail.
+        if (android.os.SystemClock.elapsedRealtime() < vm.loginLockedUntil.value) return
+        autoLoginSession = session
         startBiometricLogin()
     }
 
@@ -1105,12 +1150,38 @@ class MainActivity : FragmentActivity() {
         navTo(Screen.BlePipe)
     }
 
-    /** If the launch carried a device address (only set when the widget showed "disconnected"),
-     *  reconnect to it. From the lock screen this runs after the unlock the system already required
-     *  to open the activity, so no sensitive action happens on a locked device. */
+    /** If the launch carried a reconnect request (only set when the widget showed "disconnected"),
+     *  follow it: attach the console to the relay pipe's link, or reconnect to the stored address
+     *  (a direct connect to the pipe's own device is routed to the attach path by BleManager). From
+     *  the lock screen this runs after the unlock the system already required to open the activity,
+     *  so no sensitive action happens on a locked device. */
     private fun handleWidgetConnect(intent: Intent?) {
-        val address = intent?.getStringExtra(EXTRA_CONNECT_ADDRESS) ?: return
-        intent.removeExtra(EXTRA_CONNECT_ADDRESS) // consume so it doesn't re-fire
+        if (intent == null) return
+        val attach = intent.getBooleanExtra(EXTRA_ATTACH_CONSOLE, false)
+        val address = intent.getStringExtra(EXTRA_CONNECT_ADDRESS)
+        if (!attach && address == null) return
+        // Consume both so they don't re-fire.
+        intent.removeExtra(EXTRA_ATTACH_CONSOLE)
+        intent.removeExtra(EXTRA_CONNECT_ADDRESS)
+        if (attach) {
+            // An attach request while the pipe has no link only opens the app: the console attaches
+            // (or the Devices page offers it) once the pipe is ready.
+            if (!vm.pipeConsoleAvailable.value) return
+            // Attaching needs only Nearby devices (connect), which the running pipe already holds; no scan.
+            val canConnect = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(this, android.Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+            if (canConnect) vm.attachConsole()
+            else vm.reportError("Attaching the console needs the Nearby devices permission.")
+            return
+        }
+        if (address == null) return
+        // The console last rode the pipe and its link is reconnecting: a direct connect to an old
+        // address is the wrong path (HardwareOne in glasses mode is reached only through the pipe).
+        if (vm.awaitingPipeLink.value) {
+            vm.reportInfo("The console attaches once the phone link is ready.")
+            return
+        }
         val missing = BleManager.requiredPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
@@ -1118,8 +1189,13 @@ class MainActivity : FragmentActivity() {
     }
 
     companion object {
+        /** [autoLoginSession] before any attempt, or re-armed: no console session has that value. */
+        private const val NO_AUTO_LOGIN = -1L
         /** Intent extra: a device MAC the app should reconnect to (set by the widget when offline). */
         const val EXTRA_CONNECT_ADDRESS = "hw1_connect_address"
+        /** Intent extra (boolean, no address): attach the console to the relay pipe's link (set by
+         *  the widget when offline while the pipe has one). */
+        const val EXTRA_ATTACH_CONSOLE = "hw1_attach_console"
         /** Intent extra: open the BLE relay pipe page (set by the pipe's notification). */
         const val EXTRA_OPEN_PIPE = "hw1_open_pipe"
     }

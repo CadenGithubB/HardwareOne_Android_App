@@ -3,8 +3,10 @@ package com.hardwareone.console.pipe
 import org.json.JSONObject
 
 /**
- * The pipe's persisted configuration besides the secret: the one approved relay destination.
- * Stage 4 keeps no P4 address and no enrollment marker (R12); the secret has its own store (R11).
+ * The pipe's persisted configuration besides the secret: the one approved relay destination. It
+ * is optional: the phone link runs with the secret alone, and without a destination every relay
+ * OPEN is refused. Stage 4 keeps no P4 address and no enrollment marker (R12); the secret has its
+ * own store (R11).
  */
 data class PipeConfig(val target: PipeTarget) {
     fun toJson(): String = JSONObject()

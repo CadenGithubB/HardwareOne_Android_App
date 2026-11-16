@@ -9,10 +9,10 @@ import org.junit.Test
 
 /**
  * Pipe passphrase entry rules and PSK derivation (DECISIONS Q6 / A-7 / A-9). Expected values come
- * from the firmware, not from [PipeSecret]: the P4 stores what `phonepipesecret` leaves after
+ * from the firmware, not from [PipeSecret]: the P4 stores what `phone secret` leaves after
  * Arduino `String::trim` (C-locale `isspace`: 09–0D, 20), checks `length() > 128` and then
  * `blePassphrasePolicyError` (length < 10, then upper, lower, digit, punctuation via C-locale
- * ctype) over raw bytes (Bluetooth.cpp `cmd_phonepipesecret`). Android additionally refuses what
+ * ctype) over raw bytes (Bluetooth.cpp `phoneSecretCommand`). Android additionally refuses what
  * the serial console cannot carry (NUL, CR, LF) and text that is not valid UTF-16. Every expected
  * byte string below was encoded independently of the implementation and is asserted as hex.
  * The PSK comes from tools/ble_secure/fixtures/phone_secure_channel_v1_vectors.json.

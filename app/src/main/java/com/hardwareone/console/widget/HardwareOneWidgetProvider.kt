@@ -10,6 +10,7 @@ import android.view.View
 import android.widget.RemoteViews
 import com.hardwareone.console.MainActivity
 import com.hardwareone.console.R
+import com.hardwareone.console.pipe.PhonePipe
 
 /**
  * Home-screen / lock-screen widget: a connection dot, the device name, and a configurable set of
@@ -18,9 +19,10 @@ import com.hardwareone.console.R
  * A widget can't hold a BLE connection itself (it's just [RemoteViews]), so it renders the LAST-KNOWN
  * snapshot the app persisted via [push]. While the app runs it pushes live updates; when the app is
  * gone the widget keeps the last snapshot — hence the "updated HH:mm" field, so a stale glance is
- * obvious. Tapping opens the app and, if currently disconnected, asks it to reconnect to the last
- * device. Which optional fields show is chosen PER WIDGET in [WidgetConfigActivity]; a short widget
- * collapses to a single line.
+ * obvious. Tapping opens the app and, if currently disconnected, asks it to attach the console to
+ * the relay pipe's link when the pipe has one, else to reconnect to the last device. Which optional
+ * fields show is chosen PER WIDGET in [WidgetConfigActivity]; a short widget collapses to a single
+ * line.
  */
 class HardwareOneWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
@@ -62,12 +64,16 @@ class HardwareOneWidgetProvider : AppWidgetProvider() {
          * Persist the latest device snapshot and refresh every placed widget. Safe to call from any
          * thread with an application [context]. [name]/[address]/[firmware] are only overwritten when
          * non-empty, so a disconnect keeps the last device's identity (and its reconnect target).
+         * The app passes no [address] on the phone link, so an attached console never stores one.
+         * [viaPipe] (null = unchanged) records whether the last session rode the relay pipe's link,
+         * so a tap goes back the same way even after a cold start.
          */
         fun push(
             context: Context,
             connected: Boolean,
             name: String?,
             address: String?,
+            viaPipe: Boolean?,
             batteryPct: Int,
             charging: Boolean,
             hasBattery: Boolean,
@@ -85,6 +91,7 @@ class HardwareOneWidgetProvider : AppWidgetProvider() {
                 putLong("updatedMs", System.currentTimeMillis()) // for the staleness check in render()
                 if (!name.isNullOrEmpty()) putString("name", name)
                 if (!address.isNullOrEmpty()) putString("address", address)
+                if (viaPipe != null) putBoolean("viaPipe", viaPipe)
                 if (!firmware.isNullOrEmpty()) putString("firmware", firmware)
                 apply()
             }
@@ -105,13 +112,20 @@ class HardwareOneWidgetProvider : AppWidgetProvider() {
             val firmware = p.getString("firmware", null)?.takeIf { it.isNotEmpty() }
             val updated = p.getString("updated", null)?.takeIf { it.isNotEmpty() }
             val address = p.getString("address", null)?.takeIf { it.isNotEmpty() }
+            val lastViaPipe = p.getBoolean("viaPipe", false)
             val updatedMs = p.getLong("updatedMs", 0L)
             val stale = updatedMs > 0L && System.currentTimeMillis() - updatedMs > STALE_MS
             // A frozen "connected" can't be trusted once the snapshot is stale (the app likely died
             // without a clean disconnect). For a fresh snapshot we trust the app's last push; when it's
             // stale we confirm against the OS's CURRENT GATT view — a cheap local query, no BLE I/O —
-            // which reads disconnected once the app process is gone (the link dies with it).
-            val reallyConnected = if (!stale) connected else (address?.let { isGattConnected(context, it) } ?: false)
+            // which reads disconnected once the app process is gone (the link dies with it). Not while
+            // the relay pipe runs: its own link to HardwareOne counts as connected there too, whether
+            // or not the console is attached, so a stale snapshot then reads offline.
+            val reallyConnected = when {
+                !stale -> connected
+                PhonePipe.state.value.running -> false
+                else -> address?.let { isGattConnected(context, it) } ?: false
+            }
             fun on(key: String) = fieldEnabled(context, id, FIELDS.first { it.key == key })
 
             val views = RemoteViews(context.packageName, R.layout.widget_hardwareone)
@@ -143,12 +157,21 @@ class HardwareOneWidgetProvider : AppWidgetProvider() {
             views.setTextViewText(R.id.widget_details, details)
             views.setViewVisibility(R.id.widget_details, if (details.isEmpty()) View.GONE else View.VISIBLE)
 
-            // Tap: open the app; if currently disconnected and we know the last device, ask it to
-            // reconnect (the app does the BLE — a widget can't, and from the lock screen this prompts
-            // unlock first, which is the right security behavior). FLAG_UPDATE_CURRENT so the extra
-            // tracks the current connection state; a per-id request code keeps widgets distinct.
+            // Tap: open the app; if currently disconnected, ask it to go back the way the last
+            // session went: attach the console to the relay pipe's link (no address involved) after
+            // a session over it, else reconnect to the last direct device, whose address is the only
+            // one stored (the app does the BLE — a widget can't, and from the lock screen this prompts
+            // unlock first, which is the right security behavior). With no direct device stored, an
+            // attach while the pipe has a link. FLAG_UPDATE_CURRENT so the extras track the current
+            // connection state; a per-id request code keeps widgets distinct.
             val open = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (!reallyConnected && address != null) open.putExtra(MainActivity.EXTRA_CONNECT_ADDRESS, address)
+            if (!reallyConnected) {
+                when {
+                    lastViaPipe -> open.putExtra(MainActivity.EXTRA_ATTACH_CONSOLE, true)
+                    address != null -> open.putExtra(MainActivity.EXTRA_CONNECT_ADDRESS, address)
+                    PhonePipe.consoleLink.value != null -> open.putExtra(MainActivity.EXTRA_ATTACH_CONSOLE, true)
+                }
+            }
             val pi = PendingIntent.getActivity(
                 context, id, open,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,

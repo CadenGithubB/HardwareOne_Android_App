@@ -43,19 +43,38 @@ interface PipeSocket : Closeable {
 
 class PipeConnectException(val error: PipeError) : IOException("pipe connect failed (${error.code})")
 
-/** Opens the single TCP connection an OPEN allows: resolve, check the route, connect. No retries. */
+/**
+ * Opens the single TCP connection a relay OPEN allows: resolve, check the route, connect. No
+ * retries. The engine reaches it only through a [DispatchingConnector].
+ */
 fun interface PipeConnector {
     fun connect(target: PipeTarget, timeoutMs: Long): PipeSocket
 }
 
-/** What an OPEN must pass before any DNS or TCP. */
+/**
+ * What an OPEN must pass before any DNS or TCP, and the phone's flag byte. Called under the engine
+ * lock, at every send opportunity for the flags: every method must be cheap and never block.
+ */
 interface PipeGate {
+    /**
+     * Relay forwarding is switched on and a destination is stored. Checked first: while false
+     * every relay OPEN gets OPEN_ERR 16 (SERVICE_OFF), ahead of BUSY (erratum 6), and the link and
+     * the session stay up.
+     */
+    fun relayAvailable(): Boolean = true
     /** The configured destination, compared byte for byte. */
     fun allowed(target: PipeTarget): Boolean
     /** The configured VPN prerequisite currently holds. */
     fun vpnAvailable(): Boolean
     /** The VPN still routes [address] (checked again when a connect completes). */
     fun routes(address: java.net.InetAddress): Boolean = true
+    /** RELAY_ON (flag bit 0): relay forwarding on, a destination saved and the network usable. */
+    fun relayOn(): Boolean = relayAvailable() && vpnAvailable()
+    /**
+     * CONSOLE_WANTED (flag bit 1): the app wants the console stream and the stored secret is a
+     * valid device code; while false every console OPEN gets OPEN_ERR 16 (firmware-009 §6.2 #7).
+     */
+    fun consoleWanted(): Boolean = false
 }
 
 /** Why a session ended: decides the 30 s cooldown (R14 / A-5) and what the UI says. */
@@ -81,6 +100,13 @@ data class PipeEnd(
     val authenticated: Boolean,
     /** HELLO_ACK's notification had completed (the phone's local readiness). */
     val ready: Boolean,
+    /**
+     * The device's inner HELLO carried an inner version other than 2 (firmware-009 §5.4): the
+     * phone answered with the version signal when it safely could, and the end counts toward the
+     * 3-strike mismatch latch ([PipeVersionLatch]). It never charges the 30 s authentication
+     * cooldown (X2 v2 `p4_hello_v1`: no cooldown).
+     */
+    val versionMismatch: Boolean = false,
 )
 
 /**
@@ -111,18 +137,25 @@ data class PipeStreamRecord(
     val bytesFromDevice: Long,
     val peerReset: Boolean,
     val peerClose: Boolean,
+    /** The console stream (slot 2), not a relay one. */
+    val console: Boolean = false,
 )
 
 /** Counters for the settings screen. States, reason codes and sizes only, never endpoints or bytes. */
 data class PipeStats(
     /** idle | handshake | secure | ready | ending */
     val stage: String = "idle",
-    /** The current (or last) session's corr, as `phonepipe stats` prints it; null before the inner HELLO. */
+    /** The current (or last) session's corr, as line 1 of `relay status` prints it; null before the inner HELLO. */
     val corr: String? = null,
     val mtu: Int = 0,
     /** Inner frame limit in use: P until HELLO_ACK, then the negotiated value. */
     val frame: Int = 0,
+    /** Live relay streams (the console is [consoleOpen]). */
     val liveStreams: Int = 0,
+    /** The P4's CONSOLE_OFFERED from its HELLO or latest LINK_STATE; null outside a READY session. */
+    val consoleOffered: Boolean? = null,
+    /** A v2 console stream is open (its endpoint is published). */
+    val consoleOpen: Boolean = false,
     /** OPENs the device sent in the current session. */
     val opens: Int = 0,
     val sessions: Int = 0,
@@ -167,9 +200,22 @@ data class PipeStats(
  * instance is retired and a late platform callback can never complete a later session's frame.
  * Socket results carry the session and target generation and are dropped (closing the socket) when
  * stale, so nothing crosses a reconnect or a destination change.
+ *
+ * The link needs only the secret: with relay forwarding off or no destination stored
+ * ([PipeGate.relayAvailable]) the session still reaches READY and stays up, and every relay OPEN
+ * is refused with OPEN_ERR 16.
+ *
+ * Inner protocol v2 (firmware-009 §5). The phone's flags (RELAY_ON, CONSOLE_WANTED) come from the
+ * [gate] at every send opportunity, so a change goes out as LINK_STATE without being reported; the
+ * owner calls [flagsChanged] so an idle link gets that opportunity at once. The console stream (an
+ * OPEN of type 4) is a [ConsoleEndpoint], not a socket: its DATA is decoded inline on the engine
+ * thread, its sends go straight into the session's buffer, and [onConsole] publishes it from its
+ * OPEN_OK until it ends. Relay-only operations ([vpnLost], [relayOff], [retarget], [resetStreams],
+ * [recheckRoutes]) never touch it. Every timed send rule is checked at a send opportunity (each
+ * submission, each event, and [PipeSession.nextDue]), never on a free-running tick (erratum 5).
  */
 class PipeEngine(
-    private val connector: PipeConnector,
+    connector: PipeConnector,
     private val gate: PipeGate,
     private val onStats: (PipeStats) -> Unit = {},
     /** Called once per session after its teardown, off the engine lock. */
@@ -192,7 +238,15 @@ class PipeEngine(
     private val privateKey: () -> ByteArray? = { null },
     private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "pipe-engine").apply { isDaemon = true } },
     private val watchdog: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "pipe-watchdog").apply { isDaemon = true } },
+    /**
+     * The live console stream from its OPEN_OK, then null the moment it ends (CLOSE either way,
+     * RESET, session end). Called under the engine lock, so it must only publish the handle.
+     */
+    private val onConsole: (ConsoleStreamHandle?) -> Unit = {},
 ) {
+    /** Every admitted stream goes through it: relay to the given connector, the console to its endpoint. */
+    private val streams: DispatchingConnector = connector as? DispatchingConnector ?: DispatchingConnector(connector)
+
     private enum class Phase { IDLE, HANDSHAKE, PIPE, ENDING }
 
     private class Submission(val token: Long, val startedAt: Long, val handshake: Boolean, val helloAck: Boolean, val openOk: Int, val reset: Boolean)
@@ -260,6 +314,43 @@ class PipeEngine(
     private var stats = PipeStats()
     private var reportedStage = "idle"
 
+    /** The current session's live console stream (published through [onConsole]). */
+    private var console: ConsoleEndpoint? = null
+    /** Endpoints with deliveries queued under the lock, handed on once it is released. */
+    private val consoleFlush = LinkedHashSet<ConsoleEndpoint>()
+    /** Console traffic moved: take the short wake lock (at most once per [CONSOLE_WAKE_MS]). */
+    private var consoleWake = false
+    private var consoleWakeAt = Long.MIN_VALUE / 2
+    /** The send opportunity armed for the session's next timed rule ([PipeSession.nextDue]). */
+    private var wakeAt = Long.MAX_VALUE
+    private var wakeTask: ScheduledFuture<*>? = null
+
+    /** The console endpoints' way into the session: short, under the lock, never blocking. */
+    private val consoleLink = object : ConsoleEndpoint.Link {
+        override fun write(session: Long, id: Int, record: ByteArray): SendResult {
+            val result = lock.withLock {
+                val s = this@PipeEngine.session
+                val ep = console
+                if (session != token || phase != Phase.PIPE || s == null || ep == null || ep.streamId != id) return@withLock SendResult.CLOSED
+                s.consoleWrite(id, record, 0, record.size).also {
+                    if (it == SendResult.NO_CREDIT) ep.noCreditLocked() else if (it == SendResult.OK) noteConsoleTrafficLocked()
+                }
+            }
+            if (result == SendResult.OK) afterChange()
+            return result
+        }
+
+        override fun close(session: Long, id: Int) {
+            lock.withLock {
+                val s = this@PipeEngine.session
+                if (session != token || phase != Phase.PIPE || s == null) return@withLock
+                s.closeConsole(id)
+                console?.takeIf { it.streamId == id }?.let { endConsoleLocked(it, null) }
+            }
+            afterChange()
+        }
+    }
+
     val currentStats: PipeStats get() = lock.withLock { stats }
 
     /** A session exists (from admission until its teardown finished). */
@@ -308,7 +399,13 @@ class PipeEngine(
             resetPending = false
             disconnected = false
             settleArmed = false
-            stats = stats.copy(stage = "handshake", corr = null, mtu = linkMtu, frame = p, liveStreams = 0, opens = 0, sessions = stats.sessions + 1)
+            console = null
+            wakeAt = Long.MAX_VALUE
+            wakeTask = null
+            stats = stats.copy(
+                stage = "handshake", corr = null, mtu = linkMtu, frame = p, liveStreams = 0, opens = 0, sessions = stats.sessions + 1,
+                consoleOffered = null, consoleOpen = false,
+            )
             ticker = runCatching { executor.scheduleWithFixedDelay({ tick() }, TICK_MS, TICK_MS, TimeUnit.MILLISECONDS) }.getOrNull()
         }
         afterChange()
@@ -349,14 +446,46 @@ class PipeEngine(
         afterChange()
     }
 
-    /** An authority change (Stop, Forget, new secret): best-effort encrypted RESET 14, then disconnect. */
-    fun cancel() {
-        lock.withLock { terminateLocked(PipeEndKind.CANCELLED, PipeError.CANCELLED, allowReset = true) }
+    /**
+     * An authority change (Stop, Forget, new secret): best-effort encrypted stream-0 RESET [why]
+     * (14 CANCELLED by default), then disconnect.
+     */
+    fun cancel(why: PipeError = PipeError.CANCELLED) {
+        lock.withLock { terminateLocked(PipeEndKind.CANCELLED, why, allowReset = true) }
         afterChange()
     }
 
-    /** VPN lost or no longer routes: end every stream (the authenticated pipe itself stays up, F5). */
+    /**
+     * The app lifecycle stops the link ("Keep the link in the background" off and its grace
+     * expired): best-effort stream-0 RESET 18 (PAUSED), an ordinary session end for the P4.
+     */
+    fun pause() = cancel(PipeError.PAUSED)
+
+    /**
+     * The phone's flags may have changed ([PipeGate.relayOn], [PipeGate.consoleWanted]): offer a
+     * send opportunity now, where a change is queued as LINK_STATE (spaced 1 s from queue time).
+     */
+    fun flagsChanged() = afterChange()
+
+    /** VPN lost or no longer routes: end every relay stream (the pipe and the console stay up, F5). */
     fun vpnLost() = resetStreams(PipeError.VPN_UNAVAILABLE)
+
+    /**
+     * Relay forwarding was switched off, as one step under the engine lock: [swap] turns
+     * [PipeGate.relayAvailable] false, then every live relay stream ends with code 16 (OPEN_ERR
+     * while connecting, RESET once open) and later relay OPENs get OPEN_ERR 16; the flag change
+     * goes out as LINK_STATE, queued ahead of the RESETs (firmware-010 §2: the P4 then stops
+     * choosing the phone path at once). The session, the console, stream IDs and sequences carry on.
+     * Switching relay on needs no engine step beyond [flagsChanged]: the gate admits again.
+     */
+    fun relayOff(swap: () -> Unit = {}) {
+        lock.withLock {
+            swap()
+            session?.takeIf { phase == Phase.PIPE }?.announceFlags()
+            resetStreamsLocked(PipeError.SERVICE_OFF)
+        }
+        afterChange()
+    }
 
     /**
      * The destination changed (FW-3), as one step under the engine lock: [swap] installs the new
@@ -368,12 +497,14 @@ class PipeEngine(
         lock.withLock {
             swap()
             targetGeneration++
+            // No destination any more is RELAY_ON 0: announced ahead of the RESETs, as for relay off.
+            session?.takeIf { phase == Phase.PIPE }?.announceFlags()
             resetStreamsLocked(PipeError.TARGET_DENIED)
         }
         afterChange()
     }
 
-    /** Ends every live stream with [error] (OPEN_ERR before OPEN_OK, RESET after); the session stays up. */
+    /** Ends every live relay stream with [error] (OPEN_ERR before OPEN_OK, RESET after); the session and the console stay up. */
     fun resetStreams(error: PipeError) {
         lock.withLock { resetStreamsLocked(error) }
         afterChange()
@@ -396,9 +527,12 @@ class PipeEngine(
         afterChange()
     }
 
-    /** Service stop: best-effort RESET 14, wait briefly for the teardown, then stop every thread. */
-    fun shutdown() {
-        cancel()
+    /**
+     * Service stop: best-effort stream-0 RESET [why] (14, or 18 PAUSED for the app lifecycle),
+     * wait briefly for the teardown, then stop every thread.
+     */
+    fun shutdown(why: PipeError = PipeError.CANCELLED) {
+        cancel(why)
         lock.withLock {
             val until = clock() + SHUTDOWN_WAIT_MS
             while (phase != Phase.IDLE) {
@@ -486,7 +620,10 @@ class PipeEngine(
                 }
                 // The inner HELLO deadline starts here, at CONFIRM_ACK verification (R5).
                 phase = Phase.PIPE
-                session = PipeSession(frameLimit, clock(), ::admit, random, ::outcomeLocked, ::streamEndLocked)
+                session = PipeSession(
+                    frameLimit, clock(), ::admit, random, ::outcomeLocked, ::streamEndLocked,
+                    flags = ::flagsLocked, consoleOpened = ::consoleOpenedLocked, consoleData = ::consoleDataLocked,
+                )
             }
             is PipeSecureChannel.Rx.Data -> {
                 val s = session
@@ -565,8 +702,15 @@ class PipeEngine(
                     v = handshakeTx ?: return@withLock
                 } else {
                     val s = session ?: return@withLock
-                    val n = s.peek(frame)
-                    if (n == 0) return@withLock // idle, or a failure inside peek that afterChange handles
+                    val at = clock()
+                    // A send opportunity: the session applies its timed rules at `at` first.
+                    val n = s.peek(frame, at)
+                    if (n == 0) {
+                        // Idle (or a failure inside peek that afterChange handles): the next timed
+                        // rule gets its own opportunity, never waiting for the ticker (erratum 5).
+                        if (s.state == PipeSession.State.READY) armWakeLocked(s.nextDue(at), at)
+                        return@withLock
+                    }
                     if (n > frameLimit) {
                         terminateLocked(PipeEndKind.TRANSPORT, PipeError.BAD_PROTOCOL, allowReset = false)
                         return@withLock
@@ -654,9 +798,12 @@ class PipeEngine(
                     if (wasFailed || s.state == PipeSession.State.FAILED) resetUnsafe = true
                     stats = stats.copy(framesOut = stats.framesOut + 1)
                     if (sub.openOk != 0) s.find(sub.openOk)?.let {
-                        stats = stats.copy(lastOpenOkMs = now - it.openedAt)
+                        // The A-1 margin is a relay figure: the console answers at once.
+                        if (!it.console) stats = stats.copy(lastOpenOkMs = now - it.openedAt)
                         openOkAt[sub.openOk] = now
                     }
+                    // Console DATA left the ring: a send refused for room may try again.
+                    console?.let { ep -> if (s.consoleSpace(ep.streamId) > 0) roomLocked(ep) }
                 }
             }
             PipeSubmit.REFUSED -> terminateLocked(PipeEndKind.TRANSPORT, PipeError.BAD_PROTOCOL, allowReset = false)
@@ -715,7 +862,9 @@ class PipeEngine(
     /**
      * Ends the session (idempotent; the first reason wins). An encrypted stream-0 RESET is prepared
      * only for an inner-protocol failure or a cancellation, while the channel is healthy and no
-     * submission is outstanding (R7): never after a crypto, transport or uncertain failure.
+     * submission is outstanding (R7): never after a crypto, transport or uncertain failure. Before
+     * HELLO_ACK the phone sends nothing, with one exception: a version mismatch in the inner HELLO,
+     * answered with the version signal as the first inner frame (firmware-009 §5.4).
      */
     private fun terminateLocked(kind: PipeEndKind, error: PipeError?, allowReset: Boolean, unsettled: Boolean = false) {
         if (phase == Phase.IDLE || phase == Phase.ENDING) return
@@ -724,15 +873,21 @@ class PipeEngine(
         val authenticated = phase == Phase.PIPE
         val quiet = submitting == null && awaiting == null && !resetUnsafe && !unsettled && !disconnected
         if (s != null && s.state != PipeSession.State.FAILED) s.fail(error ?: PipeError.CANCELLED)
+        // The session's end reached the console through its session_end record; this is the backstop.
+        console?.let { endConsoleLocked(it, null) }
+        wakeTask?.cancel(false)
+        wakeTask = null
+        wakeAt = Long.MAX_VALUE
         var reset: ByteArray? = null
-        if (allowReset && quiet && s != null && ch != null && ch.state == PipeSecureChannel.State.ESTABLISHED && s.helloAckSent) {
+        val mayReset = s != null && (s.helloAckSent || s.versionMismatch)
+        if (allowReset && quiet && s != null && ch != null && ch.state == PipeSecureChannel.State.ESTABLISHED && mayReset) {
             val n = s.failureFrame(frame)
             if (n in PipeWire.HEADER..frameLimit) reset = ch.seal(frame.copyOf(n))?.takeIf { it.size <= valueLimit }
         }
         ch?.wipe()
         phase = Phase.ENDING
         sessionCorr = s?.deviceNonce?.let(::hexOf)
-        ending = PipeEnd(token, kind, s?.error ?: error, unsettled, authenticated, ready)
+        ending = PipeEnd(token, kind, s?.error ?: error, unsettled, authenticated, ready, versionMismatch = s?.versionMismatch == true)
         resetFrame = reset
         resetPending = reset != null
         teardownStarted = false
@@ -742,7 +897,7 @@ class PipeEngine(
         generation++
         closing.addAll(ios.values)
         ios.clear()
-        stats = stats.copy(stage = "ending", lastEnd = kind, lastError = s?.error ?: error, liveStreams = 0)
+        stats = stats.copy(stage = "ending", lastEnd = kind, lastError = s?.error ?: error, liveStreams = 0, consoleOffered = null, consoleOpen = false)
         changed.signalAll()
     }
 
@@ -852,6 +1007,8 @@ class PipeEngine(
 
     /** A stream left the session: its record, with this session's corr (under the lock). */
     private fun streamEndLocked(e: PipeSession.StreamEnd) {
+        // The console's end reaches its endpoint (and clears the published handle) right here.
+        if (e.console) console?.takeIf { it.streamId == e.id }?.let { endConsoleLocked(it, e.closeReason) }
         val okAt = openOkAt.remove(e.id)
         val refused = e.how.startsWith("open_err")
         // OPEN_OK accepted (or under way when the stream ended); OPEN_ERR; or neither, when the
@@ -875,6 +1032,7 @@ class PipeEngine(
             bytesFromDevice = e.bytesFromDevice,
             peerReset = e.byPeer && e.how.startsWith("reset"),
             peerClose = e.byPeer && e.how.startsWith("close"),
+            console = e.console,
         )
         runCatching { onStreamRecord(record) }
     }
@@ -882,6 +1040,10 @@ class PipeEngine(
     private fun hexOf(b: ByteArray): String = b.joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
     private fun toIdleLocked() {
+        console?.let { endConsoleLocked(it, null) }
+        wakeTask?.cancel(false)
+        wakeTask = null
+        wakeAt = Long.MAX_VALUE
         phase = Phase.IDLE
         token = 0
         link = null
@@ -896,7 +1058,7 @@ class PipeEngine(
         resetPending = false
         teardownStarted = false
         settleArmed = false
-        stats = stats.copy(stage = "idle", liveStreams = 0, frame = 0)
+        stats = stats.copy(stage = "idle", liveStreams = 0, frame = 0, consoleOffered = null, consoleOpen = false)
         changed.signalAll()
     }
 
@@ -908,8 +1070,10 @@ class PipeEngine(
     // ---- shared --------------------------------------------------------------------------
 
     private fun admit(target: PipeTarget): PipeError? {
-        // Called from PipeSession.receive, under the lock. No DNS or TCP here.
+        // Called from PipeSession.receive for a relay OPEN, under the lock. No DNS or TCP here.
+        // Relay off (or no destination) first: 16, ahead of the slot check and the allowlist.
         return when {
+            !gate.relayAvailable() -> PipeError.SERVICE_OFF
             !gate.allowed(target) -> PipeError.TARGET_DENIED
             !gate.vpnAvailable() -> PipeError.VPN_UNAVAILABLE
             connecting >= MAX_CONNECTS -> PipeError.NO_RESOURCES
@@ -917,10 +1081,78 @@ class PipeEngine(
         }
     }
 
+    /** The phone's flag byte for HELLO_ACK and LINK_STATE (under the lock, at every send opportunity). */
+    private fun flagsLocked(): Int =
+        (if (gate.relayOn()) PipeWire.PHONE_RELAY_ON else 0) or (if (gate.consoleWanted()) PipeWire.PHONE_CONSOLE_WANTED else 0)
+
+    /** A console OPEN passed the session's checks: its endpoint, through the dispatcher's own check. */
+    private fun consoleOpenedLocked(id: Int, type: Int, port: Int): Boolean {
+        val ep = streams.console(type, port, token, id, consoleLink) ?: return false
+        console?.let { endConsoleLocked(it, null) }
+        console = ep
+        stats = stats.copy(consoleOpen = true)
+        runCatching { onConsole(ep) }
+        return true
+    }
+
+    /** Console DATA, inline (the session counts it consumed). false = malformed: the session answers RESET 1. */
+    private fun consoleDataLocked(id: Int, b: ByteArray, off: Int, n: Int): Boolean {
+        val ep = console?.takeIf { it.streamId == id } ?: return true
+        consoleFlush += ep
+        noteConsoleTrafficLocked()
+        return ep.receiveLocked(b, off, n)
+    }
+
+    /** The console stream is over: its endpoint hears why once, and the published handle is cleared at once. */
+    private fun endConsoleLocked(ep: ConsoleEndpoint, reason: Int?) {
+        ep.endLocked(reason)
+        consoleFlush += ep
+        if (console === ep) {
+            console = null
+            stats = stats.copy(consoleOpen = false)
+            runCatching { onConsole(null) }
+        }
+    }
+
+    private fun roomLocked(ep: ConsoleEndpoint) {
+        ep.roomLocked()
+        consoleFlush += ep
+    }
+
+    /** Console bytes take the short wake lock at most once per [CONSOLE_WAKE_MS]; they never pin the relay's. */
+    private fun noteConsoleTrafficLocked() {
+        val now = clock()
+        if (now - consoleWakeAt < CONSOLE_WAKE_MS) return
+        consoleWakeAt = now
+        consoleWake = true
+    }
+
+    /** One send opportunity at [due] (the session's next timed rule), unless an earlier one is armed. */
+    private fun armWakeLocked(due: Long, now: Long) {
+        if (due == Long.MAX_VALUE || due >= wakeAt || executor.isShutdown) return
+        wakeTask?.cancel(false)
+        val at = maxOf(due, now + 1)
+        val t = token
+        wakeAt = at
+        wakeTask = runCatching {
+            executor.schedule({
+                lock.withLock {
+                    if (token == t && wakeAt == at) {
+                        wakeAt = Long.MAX_VALUE
+                        wakeTask = null
+                    }
+                }
+                requestPump(0)
+            }, at - now, TimeUnit.MILLISECONDS)
+        }.getOrNull()
+        if (wakeTask == null) wakeAt = Long.MAX_VALUE
+    }
+
+    /** Relay streams only: the console is never a relay operation's business (design §7). */
     private fun resetStreamsLocked(error: PipeError) {
         val s = session ?: return
         if (phase != Phase.PIPE) return
-        for (st in s.streams) if (st.live) resetStreamLocked(s, st.id, error)
+        for (st in s.streams) if (st.live && !st.console) resetStreamLocked(s, st.id, error)
     }
 
     /** OPEN_ERR before OPEN_OK has gone out, RESET after (counted through [outcomeLocked]). */
@@ -954,6 +1186,8 @@ class PipeEngine(
         val stop = ArrayList<StreamIo>(2)
         var teardown: (() -> Unit)? = null
         var stageReport: Pair<Long, String>? = null
+        var flush: List<ConsoleEndpoint> = emptyList()
+        var wakeForConsole = false
         lock.withLock {
             val s = session
             if (phase == Phase.PIPE && s != null && s.state == PipeSession.State.FAILED) {
@@ -976,11 +1210,20 @@ class PipeEngine(
                         it.remove()
                     }
                 }
-                stats = stats.copy(stage = if (ready) "ready" else "secure", frame = s.value, liveStreams = s.liveStreams, opens = s.opens)
+                stats = stats.copy(
+                    stage = if (ready) "ready" else "secure", frame = s.value, liveStreams = s.liveStreams, opens = s.opens,
+                    consoleOffered = if (s.state == PipeSession.State.READY) s.consoleOffered else null, consoleOpen = console != null,
+                )
                 if (stats.corr == null) s.deviceNonce?.let { stats = stats.copy(corr = hexOf(it)) }
             }
             stop += closing
             closing.clear()
+            if (consoleFlush.isNotEmpty()) {
+                flush = consoleFlush.toList()
+                consoleFlush.clear()
+            }
+            wakeForConsole = consoleWake
+            consoleWake = false
             if (phase == Phase.ENDING && !teardownStarted) {
                 teardownStarted = true
                 val l = link
@@ -996,7 +1239,9 @@ class PipeEngine(
             changed.signalAll()
         }
         // Keep the CPU up from a stream's OPEN (or a handshake, or a teardown) before anything blocks.
-        if (start.isNotEmpty() || stageReport?.second == "handshake" || stageReport?.second == "ending") runCatching { onWake() }
+        if (start.isNotEmpty() || wakeForConsole || stageReport?.second == "handshake" || stageReport?.second == "ending") runCatching { onWake() }
+        // Console events in stream order, off the lock; a close follows the last record before it.
+        flush.forEach { it.flush() }
         stop.forEach { it.close() }
         start.forEach { it.start() }
         // Before the teardown: a teardown with nothing outstanding finishes inside this call and
@@ -1037,7 +1282,7 @@ class PipeEngine(
             val sock = try {
                 val remaining = PipeWire.CONNECT_DEADLINE_MS - (clock() - openedAt)
                 if (remaining <= 0) throw PipeConnectException(PipeError.CONNECT_TIMEOUT)
-                connector.connect(target, remaining)
+                streams.connect(target, remaining)
             } catch (e: Exception) {
                 val error = (e as? PipeConnectException)?.error ?: PipeError.CONNECT_FAILED
                 lock.withLock {
@@ -1177,5 +1422,7 @@ class PipeEngine(
         const val MAX_EVENTS = 64
         /** Live plus abandoned connect attempts (DNS cannot be interrupted). */
         const val MAX_CONNECTS = 4
+        /** Console traffic takes the short wake lock at most this often (design §6, battery). */
+        const val CONSOLE_WAKE_MS = 5_000L
     }
 }

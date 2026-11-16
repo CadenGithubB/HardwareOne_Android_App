@@ -7,12 +7,14 @@ import org.junit.Assert.fail
 import java.io.ByteArrayOutputStream
 
 /*
- * Shared helpers for the pipe v1 JVM tests (owned by PipeSessionWireTest; other test files use
+ * Shared helpers for the pipe JVM tests (owned by PipeSessionWireTest; other test files use
  * them read-only). Every encoder here follows the protocol sources, NOT PipeSession's own encoder,
  * so comparing a session's output with these helpers is an independent check:
  *
  *  - BLE_PhonePipeCore.h (firmware P4 core) and its harness Peer, phone_pipe_harness.cpp:7-19
- *  - the v1 protocol snapshot in the Android handoff
+ *  - the v1 protocol snapshot in the Android handoff, as inner protocol v2 changed it
+ *    (firmware-009 §5.1: header byte [INNER_VERSION], HELLO/HELLO_ACK with 3 streams and a flag
+ *    byte, LINK_STATE 0x32, errors 16–18)
  *
  * Stage 4 carries each inner frame as one HW1-PIPE-v1 secure DATA value, so a session is sized by
  * P = V − 25 (the largest inner frame), not by the ATT value V; [specFrame] is that rule.
@@ -22,7 +24,7 @@ import java.io.ByteArrayOutputStream
  *    `open(id)` reach READY / an open stream through the public API and record every target the
  *    session asked `admit` about.
  *  - [specValue] / [specFrame]: V and P for an ATT MTU, written from the contract, not PipeWire.
- *  - [vector] / [vectorInt]: one value of the firmware's `phone_secure_channel_v1_vectors.json` fixture.
+ *  - [vector] / [vectorInt]: one value of the firmware's v2 handshake golden (`phone_secure_channel_v1_pipe_v2_vectors.json`).
  *  - [Device]: frames device (P4) → phone messages like the firmware, with its own sequence.
  *  - [drain] / [assertDrains]: peek + accept everything the phone has ready, decoded as [WireFrame].
  *  - [messagesOf]: joins phone frames into [WireMessage]s, checking FIRST/LAST structure.
@@ -45,7 +47,15 @@ object Op {
     const val RESET = 0x25
     const val PING = 0x30
     const val PONG = 0x31
+    /** v2: stream 0, a 4-byte flag snapshot. */
+    const val LINK_STATE = 0x32
 }
+
+/** Header byte 0 of every inner frame since firmware-009 (inner protocol v2). */
+const val INNER_VERSION = 2
+
+/** HELLO / HELLO_ACK `max_streams` in v2: two relay slots and the console. */
+const val V2_MAX_STREAMS = 3
 
 /** Header flag bits: FIRST=0x01, LAST=0x02; a one-frame control message carries both. */
 const val F_FIRST = 0x01
@@ -76,15 +86,12 @@ fun specValue(mtu: Int): Int = if (mtu < 23) 0 else minOf(mtu - 3, 512)
  */
 fun specFrame(mtu: Int): Int = if (mtu < 64) 0 else specValue(mtu) - 25
 
-private val secureVectors: JSONObject by lazy {
-    val stream = PipeSession::class.java.getResourceAsStream("/pipe/phone_secure_channel_v1_vectors.json")
-        ?: throw AssertionError("missing test resource /pipe/phone_secure_channel_v1_vectors.json")
-    stream.use { JSONObject(String(it.readBytes(), Charsets.UTF_8)) }
-}
+private val secureVectors: JSONObject by lazy { V2Fixtures.golden }
 
 /**
- * The bytes of one `*_hex` entry of the firmware fixture `phone_secure_channel_v1_vectors.json`
- * (copied verbatim from hardwareone-idf `tools/ble_secure/fixtures/`).
+ * The bytes of one `*_hex` entry of the firmware's v2 handshake golden
+ * `phone_secure_channel_v1_pipe_v2_vectors.json` (copied verbatim from hardwareone-idf
+ * `tools/ble_secure/fixtures/`; pinned in [V2Fixtures]). Its handshake fields are the v1 golden's.
  */
 fun vector(name: String): ByteArray = hex(secureVectors.getString(name))
 
@@ -115,8 +122,11 @@ fun u16(b: ByteArray, o: Int): Int = (b[o].toInt() and 0xff) or ((b[o + 1].toInt
 
 fun u32(b: ByteArray, o: Int): Long = u16(b, o).toLong() or (u16(b, o + 2).toLong() shl 16)
 
-/** HELLO body: `nonce:u64, max_streams:u8, reserved:u8, max_value:u16`. */
-fun helloBody(maxValue: Int, nonce: ByteArray = P4_NONCE, maxStreams: Int = 2, reserved: Int = 0): ByteArray =
+/**
+ * HELLO body: `nonce:u64, max_streams:u8, p4Flags:u8, max_value:u16` (v2; [reserved] is the P4's
+ * flag byte, bit 0 CONSOLE_OFFERED).
+ */
+fun helloBody(maxValue: Int, nonce: ByteArray = P4_NONCE, maxStreams: Int = V2_MAX_STREAMS, reserved: Int = 0): ByteArray =
     nonce + byteArrayOf(maxStreams.toByte(), reserved.toByte()) + le16(maxValue)
 
 /** OPEN body: `receive_limit:u32, port:u16, address_type:u8, host_length:u8, host`. */
@@ -133,7 +143,7 @@ fun rawFrame(
     seq: Long,
     flags: Int,
     body: ByteArray = ByteArray(0),
-    version: Int = 1,
+    version: Int = INNER_VERSION,
     reserved: Int = 0,
     length: Int = body.size,
 ): ByteArray {
@@ -185,7 +195,7 @@ class WireMessage(val op: Int, val id: Int, val body: ByteArray) {
 }
 
 /**
- * Joins frames into messages and fails the test unless the framing is legal: header version 1 and
+ * Joins frames into messages and fails the test unless the framing is legal: header version 2 and
  * reserved 0, DATA with flags 0 and a body, control fragments contiguous (FIRST, continuations,
  * LAST) with one opcode and stream ID, and no flag bits beyond FIRST/LAST.
  */
@@ -194,7 +204,7 @@ fun messagesOf(frames: List<WireFrame>): List<WireMessage> {
     var head: WireFrame? = null
     val joined = ByteArrayOutputStream()
     for (f in frames) {
-        assertEquals("version: $f", 1, f.version)
+        assertEquals("version: $f", INNER_VERSION, f.version)
         assertEquals("reserved: $f", 0, f.reserved)
         assertEquals("length field: $f", f.size - 12, f.length)
         if (f.op == Op.DATA) {

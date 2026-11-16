@@ -43,7 +43,12 @@ data class DiscoveredDevice(
     val rssi: Int,
 )
 
-/** Live details of the connected device, for the "Device" menu. Null when disconnected. */
+/**
+ * Live details of the connected device, for the "Device" menu. Null when disconnected.
+ *
+ * [address] is "" when [viaPipe]: the console is attached over the relay pipe's link, and that
+ * device's address is never shown, logged or stored (widget prefs included).
+ */
 data class DeviceInfo(
     val name: String,
     val address: String,
@@ -52,7 +57,26 @@ data class DeviceInfo(
     val firmware: String? = null,
     val model: String? = null,
     val manufacturer: String? = null,
+    /** True when the console runs over the relay pipe's link ([BleManager.attach]). */
+    val viaPipe: Boolean = false,
 )
+
+/**
+ * Why the last attach over the relay pipe's link ended before Ready ([BleManager.attachProblem]).
+ * [label] is short, for the pipe page's Console row.
+ */
+enum class AttachProblem(val label: String) {
+    /** The link has no command service (`blemode phone-client`, or not glasses mode). */
+    NO_CONSOLE("no console on the phone link"),
+    /** No usable secure-channel passphrase in the app (none set, or it cannot be unlocked). */
+    NO_PASSPHRASE("needs the secure-channel passphrase"),
+    /** de03 reads `{"state":"unavailable"}`: `bleconsole off`, or no `blesecret`. */
+    CONSOLE_OFF("console off on HardwareOne"),
+    /** The handshake went unanswered and the status gave no reason. */
+    NO_REPLY("HardwareOne did not answer"),
+    /** Any other setup step failed or timed out. */
+    SETUP("setup did not finish"),
+}
 
 /** A line destined for the on-screen console, tagged for colouring. */
 data class BleMessage(val text: String, val kind: Kind) {

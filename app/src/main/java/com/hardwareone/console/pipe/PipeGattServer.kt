@@ -27,7 +27,10 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** What the GATT server needs from the running pipe. */
 interface PipeGattHost {
-    /** The pipe is configured and its PSK is derived, so a session may be admitted. */
+    /**
+     * The secret's PSK is derived (no destination is needed) and the version-mismatch latch is not
+     * set, so a session may be admitted.
+     */
     fun ready(): Boolean
     /** A fresh copy of the PSK (the caller wipes it), or null when not [ready]. */
     fun psk(): ByteArray?
@@ -38,6 +41,11 @@ interface PipeGattHost {
     /** A session is being admitted: keep the CPU up from before the CCCD answer (R5). Any thread. */
     fun wake()
     fun onChange()
+    /**
+     * The link of session [token] (null = whichever) is about to be released, or its server closed:
+     * the app console lets go of it first. Called outside the server lock, on any thread; idempotent.
+     */
+    fun consoleGone(token: Long?)
 }
 
 /**
@@ -70,7 +78,6 @@ class PipeGattServer(
     private val lock = Any()
     private var current: Instance? = null
     private var nextInstance = 1
-    private var nextToken = 1L
     private var admitted: Admitted? = null
     /** An instance being retired: nothing is admitted until it is closed and reopened. */
     private var retiring: Instance? = null
@@ -106,7 +113,21 @@ class PipeGattServer(
     /** A device is admitted (from its CCCD enable until its session's teardown). */
     val hasCandidate: Boolean get() = synchronized(lock) { admitted != null }
 
-    private class Admitted(val instance: Instance, val device: BluetoothDevice, val token: Long)
+    /** [mtu]: the MTU the session was admitted with; its value and frame limits never change. */
+    private class Admitted(val instance: Instance, val device: BluetoothDevice, val token: Long, val mtu: Int)
+
+    /**
+     * The admitted session's link for the app console, or null unless [token] is still admitted on
+     * the current, unretired instance. Its MTU is the one this instance last saw for the device,
+     * else the session's own.
+     */
+    fun consoleLinkFor(token: Long): PhonePipe.ConsoleLink? {
+        synchronized(lock) {
+            val a = admitted ?: return null
+            if (a.token != token || a.instance !== current || a.instance.retired) return null
+            return PhonePipe.ConsoleLink(a.device, a.token, a.instance.mtus[a.device.address] ?: a.mtu)
+        }
+    }
 
     /** Opens a server and adds the service, unless one is open or being retired. */
     fun open(): Boolean {
@@ -154,7 +175,7 @@ class PipeGattServer(
             inst.addedAt = SystemClock.elapsedRealtime()
             if (!runCatching { s.addService(service) }.getOrDefault(false)) {
                 Log.w(TAG, "server#${inst.id} addService refused")
-                openError = "Android refused to add the pipe service."
+                openError = "Android refused to add the phone link service."
                 closeInstanceLocked(inst)
                 current = null
                 noteOpenFailureLocked()
@@ -168,6 +189,8 @@ class PipeGattServer(
 
     /** Bluetooth turned off (or going off): end the session, drop the server; [open] may run again. */
     fun close() {
+        // The console lets go before the session ends and the servers close.
+        host.consoleGone(null)
         val token = synchronized(lock) { admitted?.token }
         if (token != null) engine.end(token, PipeEndKind.TRANSPORT)
         synchronized(lock) {
@@ -192,6 +215,8 @@ class PipeGattServer(
      * the instance when a submission was left unsettled.
      */
     fun sessionEnded(end: PipeEnd) {
+        // Normally cleared at "ending" already (idempotent); never later than the release or retirement below.
+        host.consoleGone(end.token)
         var retire: Admitted? = null
         synchronized(lock) {
             val a = admitted ?: return@synchronized
@@ -200,6 +225,7 @@ class PipeGattServer(
             if (end.unsettled && current === a.instance) {
                 a.instance.retired = true
                 a.instance.retiredPeer = a.device.address
+                a.instance.retiredToken = a.token
                 retiring = a.instance
                 current = null
                 retire = a
@@ -217,6 +243,8 @@ class PipeGattServer(
     }
 
     private fun finishRetirement(inst: Instance) {
+        if (synchronized(lock) { retiring !== inst }) return
+        host.consoleGone(inst.retiredToken)
         synchronized(lock) {
             if (retiring !== inst) return
             closeInstanceLocked(inst)
@@ -232,9 +260,9 @@ class PipeGattServer(
     }
 
     /**
-     * Re-evaluates advertising: on while open, configured (PSK ready), not cooling down, nobody
-     * admitted and no instance being retired. Decided under the lock, so the last caller sees every
-     * input that changed before it.
+     * Re-evaluates advertising: on while open, [PipeGattHost.ready] (PSK derived, not latched by a
+     * version mismatch), not cooling down, nobody admitted and no instance being retired. Decided
+     * under the lock, so the last caller sees every input that changed before it.
      */
     fun refreshAdvertising() {
         synchronized(lock) {
@@ -264,7 +292,7 @@ class PipeGattServer(
             // addService accepted but onServiceAdded never came (e.g. the registration was lost).
             if (inst != null && !inst.serviceReady && !inst.serviceFailed && now - inst.addedAt > SERVICE_ADD_WAIT_MS) {
                 inst.serviceFailed = true
-                openError = "Android did not confirm the pipe service; retrying."
+                openError = "Android did not confirm the phone link service; retrying."
                 noteOpenFailureLocked()
             }
             if (retiring == null && (inst == null || inst.serviceFailed) && now >= openRetryAt) {
@@ -373,8 +401,8 @@ class PipeGattServer(
         }
     }
 
-    /** The admitted session's link: bound to its own server instance and device. */
-    private inner class Link(val inst: Instance, val device: BluetoothDevice) : PipeLink {
+    /** The admitted session's link: bound to its own server instance, device and session token. */
+    private inner class Link(val inst: Instance, val device: BluetoothDevice, val token: Long) : PipeLink {
         override fun notify(value: ByteArray): PipeSubmit {
             if (inst.retired) return PipeSubmit.REFUSED
             val s = inst.server ?: return PipeSubmit.REFUSED
@@ -406,6 +434,9 @@ class PipeGattServer(
         }
 
         override fun disconnect() {
+            // The console's client first: as a second holder it would keep the link up. This also
+            // covers the notify deadline, which disconnects before the engine reports "ending".
+            host.consoleGone(token)
             runCatching { inst.server?.cancelConnection(device) }
         }
     }
@@ -420,6 +451,8 @@ class PipeGattServer(
         @Volatile var addedAt = 0L
         /** The device whose session retired this instance: only its disconnect finishes the retirement early. */
         @Volatile var retiredPeer: String? = null
+        /** That session's token, so finishing the retirement releases only its console link. */
+        @Volatile var retiredToken: Long? = null
         val connected: MutableSet<String> = ConcurrentHashMap.newKeySet()
         val mtus = ConcurrentHashMap<String, Int>()
 
@@ -441,7 +474,7 @@ class PipeGattServer(
                     serviceFailed = !serviceReady
                     if (serviceReady) openFailures = 0
                     else {
-                        openError = "Android could not add the pipe service (status $status); retrying."
+                        openError = "Android could not add the phone link service (status $status); retrying."
                         noteOpenFailureLocked()
                     }
                 }
@@ -467,12 +500,19 @@ class PipeGattServer(
                     return
                 }
                 if (!live()) return
+                // The app console attaches its own client to this same link while the pipe is ready.
+                // Server callbacks follow the link, so that client's connect and close are not
+                // expected here; if a build did report its close as DISCONNECTED for the admitted
+                // device, the pipe would end here (deliberately unchanged).
                 admittedHere(device)?.let { engine.linkLost(it.token) }
                 refreshAdvertising()
             }
 
             override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
-                Log.i(TAG, "server#$id ${dev(device)} mtu=$mtu")
+                // Can also arrive for the admitted device mid-session (e.g. the app console's own
+                // exchange on this link). Only recorded, for the next admission and the console's
+                // fallback: a live session keeps the limits fixed from its admission MTU.
+                Log.i(TAG, "server#$id ${dev(device)} mtu=$mtu admitted=${admittedHere(device) != null}")
                 if (live()) mtus[device.address] = mtu
             }
 
@@ -519,6 +559,8 @@ class PipeGattServer(
                 var admittedNow: Admitted? = null
                 var busy = false
                 val d: PipeAttPolicy.Decision
+                // One sample for the check and the session: onMtuChanged writes without the lock.
+                val mtu = mtus[device.address] ?: 0
                 synchronized(lock) {
                     if (current !== this@Instance || retired) {
                         // Closed or replaced since the live() check above.
@@ -534,14 +576,15 @@ class PipeGattServer(
                         responseNeeded = responseNeeded, preparedWrite = preparedWrite, offset = offset, value = value,
                         admitted = mine, otherAdmitted = a != null && !mine,
                         coolingDown = host.coolingDown() || retiring != null, ready = host.ready(),
-                        mtu = mtus[device.address] ?: 0,
+                        mtu = mtu,
                     )
                     if (d.action == Action.ADMIT) {
-                        val token = nextToken++
-                        val candidate = Admitted(this@Instance, device, token)
+                        // Process-wide, so session order also holds across Stop/Start (the console link gate).
+                        val token = PhonePipe.nextSessionToken()
+                        val candidate = Admitted(this@Instance, device, token, mtu)
                         val psk = host.psk()
                         // Prepare the channel BEFORE answering, so HELLO can follow the answer at once.
-                        if (psk != null && engine.begin(Link(this@Instance, device), mtus[device.address] ?: 0, psk, token)) {
+                        if (psk != null && engine.begin(Link(this@Instance, device, token), mtu, psk, token)) {
                             admitted = candidate
                             admittedNow = candidate
                             stopAdvertisingLocked()
@@ -551,7 +594,7 @@ class PipeGattServer(
                         psk?.fill(0)
                     }
                 }
-                Log.i(TAG, "server#$id ${dev(device)} cccd action=${d.action} status=${d.status} busy=$busy mtu=${mtus[device.address] ?: 0}")
+                Log.i(TAG, "server#$id ${dev(device)} cccd action=${d.action} status=${d.status} busy=$busy mtu=$mtu")
                 when (d.action) {
                     Action.ADMIT -> {
                         val a = admittedNow

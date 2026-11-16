@@ -3,11 +3,13 @@ package com.hardwareone.console.ble
 import org.json.JSONObject
 
 /**
- * `healthstatus json` — the R1 ring's live telemetry plus the logging/history state around it.
+ * `ring health json` — the R1 ring's live telemetry plus the logging/history state around it.
  *
- * The vitals here are only meaningful while the ring is actually connected to the device, which
- * it cannot be while the phone holds the BLE link. The rest — is logging on, how often it samples,
- * when history last synced — stays true offline and is what the Health page's header reports.
+ * The vitals here are only meaningful while the ring is actually connected to the device. In
+ * glasses mode (`blemode client`) the ring, the glasses, the relay pipe and the app console run
+ * together, so they can be live while the phone is attached; in server mode (`openble`) the ring
+ * is not connected. The rest — is logging on, how often it samples, when history last synced —
+ * stays true with the ring away and is what the Health page's header reports.
  */
 data class HealthStatus(
     val ringConnected: Boolean,

@@ -72,9 +72,10 @@ class PipeEngineTest {
         r.awaitStage("secure")
         Thread.sleep(100)
         assertEquals("only HELLO and CONFIRM before the inner HELLO", 2, r.link.sent.size)
-        sendRaw(r, "01 01 0000 00000000 0c00 03 00 | 0807060504030201 02 00 e701")
+        sendRaw(r, "02 01 0000 00000000 0c00 03 00 | 0807060504030201 03 00 e701")
         val ack = r.await("HELLO_ACK") { it.op == Op.HELLO_ACK }
-        assertEquals(golden("01 02 0000 00000000 1400 03 00 | 0807060504030201 1817161514131211 02 00 e701"), toHex(ack.bytes))
+        // v2: three streams; flags RELAY_ON (relay on with a destination and the VPN up), no console wanted.
+        assertEquals(golden("02 02 0000 00000000 1400 03 00 | 0807060504030201 1817161514131211 03 01 e701"), toHex(ack.bytes))
         assertEquals(1L, ack.counter)
         r.awaitStage("ready")
         Thread.sleep(200)
@@ -107,9 +108,9 @@ class PipeEngineTest {
     /**
      * Golden session A replayed through the engine at MTU 517 (P = 487). The fixture's 1.2.3.4 is
      * the firmware harness's 192.0.2.1. OPEN_OK and OPEN_ERR(4) match byte for byte, OPEN_OK now
-     * granting consumed + 4096 = 4096 (Q11; the plaintext-era fixture granted 1024); DATA,
-     * PONG and both CLOSE_ACKs match apart from the sequence number (a CREDIT may interleave),
-     * and the sequence stays contiguous.
+     * granting 1024 as the fixture did, followed by v2's CREDIT 4096 (erratum 5); OPEN_ERR, DATA,
+     * PONG and both CLOSE_ACKs match apart from the sequence number (that CREDIT interleaves),
+     * and the sequence stays contiguous. Every frame is in its v2 form (header byte 2, three streams).
      */
     @Test
     fun goldenSessionThroughTheEngine() {
@@ -118,15 +119,17 @@ class PipeEngineTest {
         assertTrue(r.begin())
         r.subscribe()
         r.awaitStage("secure")
-        sendRaw(r, "01 01 0000 00000000 0c00 03 00 | 0807060504030201 02 00 e701")
+        sendRaw(r, "02 01 0000 00000000 0c00 03 00 | 0807060504030201 03 00 e701")
         r.await("HELLO_ACK") { it.op == Op.HELLO_ACK }
         r.awaitStage("ready")
 
         val socket = FakeSocket()
         r.connector.plan(443, ConnectPlan(socket))
-        sendRaw(r, "01 10 0100 01000000 0c00 03 00 | 00040000 bb01 01 04 c0000201")
+        sendRaw(r, "02 10 0100 01000000 0c00 03 00 | 00040000 bb01 01 04 c0000201")
         val ok = r.await("OPEN_OK") { it.op == Op.OPEN_OK }
-        assertEquals(golden("01 11 0100 01000000 0400 03 00 | 00040000"), toHex(ok.bytes))
+        assertEquals(golden("02 11 0100 01000000 0400 03 00 | 00040000"), toHex(ok.bytes))
+        val initial = r.await("CREDIT 4096 after OPEN_OK") { it.op == Op.CREDIT && it.id == 1 }
+        assertEquals(golden("02 21 0100 02000000 0400 03 00 | 00100000"), toHex(initial.bytes))
         val call = r.connector.calls.single()
         assertEquals(ADDR_IPV4, call.target.type)
         assertArrayEquals(TEST_IPV4, call.target.host)
@@ -134,35 +137,35 @@ class PipeEngineTest {
         assertTrue("one attempt, capped at 2.5 s: ${call.timeoutMs}", call.timeoutMs in 1..PipeWire.CONNECT_DEADLINE_MS)
 
         // OPEN id 2 for relay.example.com:8443 is not the approved target: OPEN_ERR(4), no connect.
-        sendRaw(r, "01 10 0200 02000000 1900 03 00 | 00040000 fb20 03 11 72656c61792e6578616d706c652e636f6d")
+        sendRaw(r, "02 10 0200 02000000 1900 03 00 | 00040000 fb20 03 11 72656c61792e6578616d706c652e636f6d")
         val err = r.await("OPEN_ERR") { it.op == Op.OPEN_ERR }
-        assertEquals(golden("01 12 0200 02000000 0200 03 00 | 0400"), toHex(err.bytes))
+        assertEquals(golden("02 12 0200 03000000 0200 03 00 | 0400"), toHex(err.bytes))
         val denied = r.gate.seen.last()
         assertEquals(ADDR_DNS, denied.type)
         assertArrayEquals(RELAY_NAME, denied.host)
         assertEquals(8443, denied.port)
 
-        sendRaw(r, "01 20 0100 03000000 0300 00 00 | aabbcc")
+        sendRaw(r, "02 20 0100 03000000 0300 00 00 | aabbcc")
         Poll.until("aabbcc to TCP") { socket.writtenBytes.size == 3 }
         assertArrayEquals(hex("aabbcc"), socket.writtenBytes)
         socket.feed(hex("aabbcc"))
         val data = r.await("phone DATA") { it.op == Op.DATA }
-        assertEquals(golden("01 20 0100 SSSSSSSS 0300 00 00 | aabbcc", data.seq), toHex(data.bytes))
+        assertEquals(golden("02 20 0100 SSSSSSSS 0300 00 00 | aabbcc", data.seq), toHex(data.bytes))
 
-        sendRaw(r, "01 30 0000 04000000 0400 03 00 | efbeadde")
+        sendRaw(r, "02 30 0000 04000000 0400 03 00 | efbeadde")
         val pong = r.await("PONG") { it.op == Op.PONG }
-        assertEquals(golden("01 31 0000 SSSSSSSS 0400 03 00 | efbeadde", pong.seq), toHex(pong.bytes))
+        assertEquals(golden("02 31 0000 SSSSSSSS 0400 03 00 | efbeadde", pong.seq), toHex(pong.bytes))
 
         // The P4 ends every request with CLOSE reason 1.
-        sendRaw(r, "01 23 0100 05000000 0200 03 00 | 0100")
+        sendRaw(r, "02 23 0100 05000000 0200 03 00 | 0100")
         val closeAck = r.await("CLOSE_ACK") { it.op == Op.CLOSE_ACK }
-        assertEquals(golden("01 24 0100 SSSSSSSS 0000 03 00", closeAck.seq), toHex(closeAck.bytes))
+        assertEquals(golden("02 24 0100 SSSSSSSS 0000 03 00", closeAck.seq), toHex(closeAck.bytes))
         Poll.until("socket closed by CLOSE") { socket.closed }
 
-        sendRaw(r, "01 23 0100 06000000 0200 03 00 | 0100") // a late CLOSE on a retired ID
+        sendRaw(r, "02 23 0100 06000000 0200 03 00 | 0100") // a late CLOSE on a retired ID
         val lateAck = r.await("late CLOSE_ACK") { it.op == Op.CLOSE_ACK && it.sent.index > closeAck.sent.index }
-        assertEquals(golden("01 24 0100 SSSSSSSS 0000 03 00", lateAck.seq), toHex(lateAck.bytes))
-        sendRaw(r, "01 20 0200 07000000 0100 00 00 | 01") // late DATA on the refused, retired ID 2
+        assertEquals(golden("02 24 0100 SSSSSSSS 0000 03 00", lateAck.seq), toHex(lateAck.bytes))
+        sendRaw(r, "02 20 0200 07000000 0100 00 00 | 01") // late DATA on the refused, retired ID 2
         r.awaitQuiet(extraMs = 200)
         assertEquals(1, r.connector.calls.size)
         assertTrue(r.link.disconnects.isEmpty())
@@ -264,6 +267,11 @@ class PipeEngineTest {
         assertEquals(1, r.connector.callsTo(443))
     }
 
+    /**
+     * A third relay OPEN while both relay slots are live is BUSY (9) and never connects. v2
+     * (erratum 6): admit is asked first, because relay off (16) must win over BUSY, so the gate
+     * judges the target; the slot check then refuses it.
+     */
     @Test
     fun thirdOpenWhileTwoStreamsAreLiveIsBusyWithoutAdmissionOrConnect() {
         val r = rig()
@@ -271,19 +279,27 @@ class PipeEngineTest {
         val s1 = r.openStream(1, 443)
         val s2 = r.openStream(2, 8443)
         val judged = r.gate.seen.size
-        val vpnChecks = r.gate.vpnChecks.get()
 
         r.open(3, 9443)
         val err = r.await("OPEN_ERR 3") { it.op == Op.OPEN_ERR && it.id == 3 }
         assertArrayEquals(le16(9), err.body)
         r.settle(200)
-        assertEquals(judged, r.gate.seen.size)
-        assertEquals(vpnChecks, r.gate.vpnChecks.get())
+        assertEquals("judged (relay on) before the slot check", judged + 1, r.gate.seen.size)
         assertEquals(0, r.connector.callsTo(9443))
+        relayOffWinsOverBusy(r)
 
         r.data(1, byteArrayOf(1))
         r.data(2, byteArrayOf(2))
         Poll.until("both streams still deliver") { s1.writtenBytes.size == 1 && s2.writtenBytes.size == 1 }
+    }
+
+    /** With both relay slots still live, relay switched off refuses the next OPEN with 16, not 9 (erratum 6). */
+    private fun relayOffWinsOverBusy(r: SecureRig) {
+        r.gate.relay = false
+        r.open(4, 9443)
+        val err = r.await("OPEN_ERR 4") { it.op == Op.OPEN_ERR && it.id == 4 }
+        assertArrayEquals(le16(PipeError.SERVICE_OFF.code), err.body)
+        r.gate.relay = true
     }
 
     /**
@@ -361,23 +377,28 @@ class PipeEngineTest {
         r.openStream(1, 443, socket)
         r.data(1, pattern(1024, 4))
         r.settle(400)
-        assertTrue("no credit while nothing was consumed", r.credits(1).isEmpty())
+        assertEquals("only v2's initial CREDIT (consumed 0 + 4096) while nothing was consumed", listOf(4096L), r.credits(1))
         assertEquals(0, socket.writtenBytes.size)
 
         socket.holdWrites(false)
         Poll.until("bytes reach TCP") { socket.writtenBytes.size == 1024 }
-        val credit = r.await("CREDIT once storage freed") { it.op == Op.CREDIT && it.id == 1 }
+        val credit = r.await("CREDIT once storage freed") { it.op == Op.CREDIT && it.id == 1 && u32(it.body, 0) > 4096 }
         assertTrue(u32(credit.body, 0) in (grantOf(r, 1) + 1)..(1024L + 4096L))
     }
 
-    /** DATA beyond OPEN_OK's grant is an authenticated flow violation: PROTOCOL, one sealed RESET(12). */
+    /**
+     * DATA beyond the phone's grant is an authenticated flow violation: PROTOCOL, one sealed
+     * RESET(12). The grant is v2's initial CREDIT 4096 (the reader holds every byte, so nothing more).
+     */
     @Test
     fun dataBeyondTheGrantedLimitEndsTheSessionWithAnEncryptedFlowReset() {
         val r = rig()
         r.ready()
         val socket = FakeSocket().apply { holdWrites(true) }
         r.openStream(1, 443, socket)
-        r.data(1, pattern(grantOf(r, 1).toInt(), 4))
+        val granted = u32(r.await("the initial CREDIT") { it.op == Op.CREDIT && it.id == 1 }.body, 0)
+        assertEquals(4096L, granted)
+        r.data(1, pattern(granted.toInt(), 4))
         r.awaitQuiet(extraMs = 100)
         val mark = r.link.sent.size
 
@@ -692,7 +713,7 @@ class PipeEngineTest {
         Poll.until("stale socket closed") { stale.returned && stale.socket.closed }
         r.settle(300)
         assertEquals("nothing more on the old link", oldValues, old.link.sent.size)
-        assertEquals("no stale OPEN_OK/OPEN_ERR on the new link", 2, r.sync(fresh).size)
+        assertEquals("HELLO_ACK, OPEN_OK and its CREDIT 4096: no stale OPEN_OK/OPEN_ERR on the new link", 3, r.sync(fresh).size)
         assertFalse(socket.closed)
         assertEquals(1, r.connector.callsTo(443))
         assertEquals(1, r.connector.callsTo(8443))

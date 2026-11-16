@@ -4,10 +4,12 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.hardwareone.console.ble.BleManager
+import com.hardwareone.console.ble.AttachProblem
 import com.hardwareone.console.ble.BleMessage
 import com.hardwareone.console.ble.ChatMessage
 import com.hardwareone.console.ble.CameraStatus
 import com.hardwareone.console.ble.ConnectionState
+import com.hardwareone.console.ble.ConsoleNotice
 import com.hardwareone.console.ble.DeviceNotification
 import com.hardwareone.console.ble.DiscoveredDevice
 import com.hardwareone.console.ble.FileReadChunk
@@ -21,6 +23,7 @@ import com.hardwareone.console.ble.OtaStep
 import com.hardwareone.console.ble.OtaUiState
 import com.hardwareone.console.ble.OtaWriteStatus
 import com.hardwareone.console.ble.RecordingItem
+import com.hardwareone.console.pipe.PhonePipe
 import com.hardwareone.console.security.CredentialStore
 import com.hardwareone.console.security.LogVault
 import com.hardwareone.console.security.SavedLog
@@ -30,9 +33,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import java.security.MessageDigest
@@ -53,6 +62,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     val connectionState: StateFlow<ConnectionState> = ble.state
     val scanResults: StateFlow<List<DiscoveredDevice>> = ble.scanResults
     val authenticated: StateFlow<Boolean> = ble.authenticated
+    /** Counts console sessions, each signed out at its start: auto-login runs once per value. */
+    val consoleSession: StateFlow<Long> = ble.consoleSession
     val bleTraffic: StateFlow<com.hardwareone.console.ble.BleTraffic> = ble.traffic
 
     /** Username of the active session (shown in the status chip), or null when not logged in. */
@@ -79,6 +90,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     // `available` so boards with no battery hardware never show the card.
     private val _battery = MutableStateFlow<com.hardwareone.console.ble.BatteryInfo?>(null)
     val battery: StateFlow<com.hardwareone.console.ble.BatteryInfo?> = _battery.asStateFlow()
+    /** When [refreshBattery] last asked (elapsedRealtime); the pages poll from it. */
+    private var batteryFetchedAt = Long.MIN_VALUE / 2
 
     // --- Perf / memory profiler (Perf screen; mirrors the OLED Perf mode) ---
     private val _memReport = MutableStateFlow<com.hardwareone.console.ble.MemReport?>(null)
@@ -164,6 +177,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     private var otaAwaitingReturn = false
     private var otaReconnectJob: Job? = null
     private var otaPollJob: Job? = null
+    // The phone link's batch: it may wait for credit between frames.
+    private var otaBatchJob: Job? = null
     private var otaStatusInFlight = false
 
     // I²C device list (`devices json`), lazily loaded when the user expands the I²C card.
@@ -445,10 +460,118 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     private val bannerQueue = ArrayDeque<DeviceNotification>()
     private var bannerJob: Job? = null
 
+    // Declared ahead of init (the capabilities section below explains them): init's collectors can
+    // run synchronously while this ViewModel is constructed (the widget's tap creates it straight
+    // from onCreate), and the first non-Ready state resets both.
+    private val _capabilities = MutableStateFlow<com.hardwareone.console.ble.DeviceCapabilities?>(null)
+    val capabilities: StateFlow<com.hardwareone.console.ble.DeviceCapabilities?> = _capabilities.asStateFlow()
+
+    // Observable, not a plain Set: the nav greys entries out from this too, so Compose has to
+    // recompose when a verb is added.
+    private val _unsupportedCommands = MutableStateFlow<Set<String>>(emptySet())
+    val unsupportedCommands: StateFlow<Set<String>> = _unsupportedCommands.asStateFlow()
+
+    // --- Console over the relay pipe's link ("attach") ---------------------------------
+    //
+    // In glasses mode (`blemode client`) HardwareOne connects to the phone's relay pipe and serves
+    // its console on that same link. The pipe publishes the link while its session is ready
+    // ([PhonePipe.consoleLink]); the console attaches to it instead of scanning and connecting.
+    // The direct path (`openble`: scan + connect) is unchanged.
+
+    /** The relay pipe holds a ready link the console can attach to. */
+    val pipeConsoleAvailable: StateFlow<Boolean> = PhonePipe.consoleLink
+        .map { it != null }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, PhonePipe.consoleLink.value != null)
+
+    /** The console is attached to the pipe's link (from attach until its client closes). */
+    val attachedViaPipe: StateFlow<Boolean> = ble.attachedViaPipe
+
+    /** Sticky attach failure for the Devices-page dialog (null = nothing to show). */
+    val attachFailure: StateFlow<String?> = ble.attachFailure
+    fun clearAttachFailure() = ble.clearAttachFailure()
+
+    /** "Open console when the phone link is up": attach on the pipe's ready edge. Persisted, default on. */
+    private val _openConsoleOnPipe = MutableStateFlow(mapsPrefs.getBoolean("open_console_on_pipe", true))
+    val openConsoleOnPipe: StateFlow<Boolean> = _openConsoleOnPipe.asStateFlow()
+
+    fun setOpenConsoleOnPipe(on: Boolean) {
+        _openConsoleOnPipe.value = on
+        autoAttachSuppressed = false // a deliberate change: try again on the next ready edge
+        mapsPrefs.edit().putBoolean("open_console_on_pipe", on).apply()
+        ble.setOpenConsoleOnLink(on) // the phone link's console stream: CONSOLE_WANTED follows it
+    }
+
+    /** Until when (elapsedRealtime ms) the device refuses logins after failed attempts; 0 = not locked. */
+    private val _loginLockedUntil = MutableStateFlow(0L)
+    val loginLockedUntil: StateFlow<Long> = _loginLockedUntil.asStateFlow()
+
+    /** The device ended the login on idle expiry while the link stayed up: offer to log in again. */
+    private val _reloginOffer = MutableStateFlow(false)
+    val reloginOffer: StateFlow<Boolean> = _reloginOffer.asStateFlow()
+    fun dismissReloginOffer() { _reloginOffer.value = false }
+
+    private val pipeRunning: StateFlow<Boolean> = PhonePipe.state
+        .map { it.running }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, PhonePipe.state.value.running)
+
+    /** One line for the pipe page's "Console" row. */
+    val consoleStatusLine: StateFlow<String> = combine(
+        attachedViaPipe, connectionState, pipeConsoleAvailable, pipeRunning,
+        combine(_openConsoleOnPipe, ble.attachProblem, ::Pair),
+    ) { attached, st, linked, running, (auto, problem) ->
+        consoleStatus(attached, st, linked, running, auto, problem)
+    }
+        .stateIn(
+            viewModelScope, SharingStarted.Eagerly,
+            consoleStatus(
+                attachedViaPipe.value, connectionState.value, pipeConsoleAvailable.value,
+                pipeRunning.value, _openConsoleOnPipe.value, ble.attachProblem.value,
+            ),
+        )
+
+    /** The latest console connection rode the pipe's link (from [deviceInfo]); a direct one clears it. */
+    private val _lastSessionViaPipe = MutableStateFlow(false)
+
+    /**
+     * The console comes back over the pipe, not by a direct connect: its last session rode the
+     * pipe's link, the pipe still runs, and its link is not up right now. RECONNECT hides and the
+     * OTA return waits, because HardwareOne in glasses mode is reached only through the pipe.
+     */
+    val awaitingPipeLink: StateFlow<Boolean> = combine(_lastSessionViaPipe, pipeRunning, pipeConsoleAvailable) {
+        via, running, linked -> via && running && !linked
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /**
+     * The last console session rode the pipe's link and that link is not up, whether or not the
+     * pipe runs. RECONNECT hides then (its target is the pipe), and the Devices page says what to do.
+     */
+    val pipeSessionNoLink: StateFlow<Boolean> = combine(_lastSessionViaPipe, pipeConsoleAvailable) {
+        via, linked -> via && !linked
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /**
+     * Pipe session auto-attach leaves alone (0 = none; session tokens are never 0) until the pipe
+     * leaves ready and comes back: the user detached the console from it, the device ended the
+     * console session there, or an attach found no console (`blemode phone-client`) or the console
+     * off on it. A mode change on the device always drops the link, so the next session tries again.
+     */
+    private var detachedPipeSession = 0L
+
+    /**
+     * An attach found no usable passphrase in the app. Unlike [detachedPipeSession] it outlives the
+     * pipe session (the cause is on this phone): auto-attach stays off until a manual attach, the
+     * "Open console when the phone link is up" switch, or a passphrase change.
+     */
+    private var autoAttachSuppressed = false
+
     val bluetoothSupported: Boolean get() = ble.isBluetoothSupported
     val bluetoothEnabled: Boolean get() = ble.isBluetoothEnabled
 
     init {
+        // The console stream inside the phone link opens on the same setting as the attach does.
+        ble.setOpenConsoleOnLink(_openConsoleOnPipe.value)
         viewModelScope.launch {
             ble.incoming.collect {
                 noteUnsupportedCommand(it)
@@ -480,6 +603,10 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                 // outlive that session. This covers disconnect too: every close path clears
                 // `authenticated`.
                 if (!authed) clearNotifications()
+                if (authed) {
+                    _reloginOffer.value = false
+                    _loginLockedUntil.value = 0L
+                }
                 // `features json` is admin-gated, so this is the first moment we can ask what
                 // this build actually contains.
                 if (authed) loadCapabilities()
@@ -510,6 +637,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                     // of the app — the next one may be a different board.
                     _unsupportedCommands.value = emptySet()
                     _capabilities.value = null
+                    _reloginOffer.value = false // nothing to log back in to
                     _filesBusy.value = false
                     if (writeOwner != WriteOwner.FILE_BROWSER && writeBytes != null) {
                         failOta("Bluetooth disconnected while the OTA package was being staged. Reconnect and restart the upload.")
@@ -538,11 +666,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         // identity). The widget can't drive BLE itself, so it just renders what we persist here on
         // each change; `updatedLabel` lets it show how stale the glance is. `deviceInfo` carries the
         // address (the widget's reconnect target) and firmware; push() keeps the last non-empty
-        // identity, so it survives a disconnect and a process restart.
+        // identity, so it survives a disconnect and a process restart. The pipe's link coming and
+        // going re-renders it too, so its tap knows whether to ask for an attach.
         viewModelScope.launch {
-            kotlinx.coroutines.flow.combine(connectionState, battery, deviceInfo) { st, bat, info ->
-                Triple(st, bat, info)
-            }.collect { pushWidgetSnapshot() }
+            kotlinx.coroutines.flow.combine(connectionState, battery, deviceInfo, pipeConsoleAvailable) { _, _, _, _ -> Unit }
+                .collect { pushWidgetSnapshot() }
         }
         // Heartbeat: while connected, re-stamp the widget snapshot every couple of minutes so a live
         // but idle link (no battery/state change) doesn't age into "stale". When the app is killed the
@@ -647,6 +775,65 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+        // Auto-attach on the pipe's ready edge. Collected here rather than in a screen so it
+        // survives navigation and rotation, and so a ViewModel created while the pipe is already
+        // ready attaches too (a StateFlow delivers its current value first).
+        viewModelScope.launch {
+            PhonePipe.consoleLink.collectLatest { link ->
+                if (link == null) {
+                    detachedPipeSession = 0L // the pipe left ready: the next session starts clean
+                    return@collectLatest
+                }
+                // A direct client already on its way to this device would ride the pipe's link:
+                // BleManager closes it now, so the idle check below (after the settle) sees that.
+                ble.onPipeLinkPublished(link)
+                if (!autoAttachWanted(link)) return@collectLatest
+                // Let the pipe settle on its fresh session, then make sure it is still this one.
+                delay(PIPE_ATTACH_SETTLE_MS)
+                val current = PhonePipe.consoleLink.value
+                if (current == null || current.session != link.session || !shouldAutoAttach(current)) {
+                    return@collectLatest
+                }
+                ble.attach(current, userInitiated = false)
+            }
+        }
+        // What an attach found decides whether auto-attach keeps trying.
+        viewModelScope.launch {
+            ble.attachProblem.collect { problem ->
+                when (problem) {
+                    AttachProblem.NO_PASSPHRASE -> autoAttachSuppressed = true
+                    // Supported settings on the device: leave the session the attach ran on alone.
+                    AttachProblem.NO_CONSOLE, AttachProblem.CONSOLE_OFF -> latchPipeSession(ble.attachProblemSession)
+                    else -> Unit
+                }
+            }
+        }
+        viewModelScope.launch {
+            ble.notices.collect { notice ->
+                when (notice) {
+                    // The device's own line is already in the console; this adds what the app does.
+                    is ConsoleNotice.LockedOut -> if (notice.seconds > 0) {
+                        _loginLockedUntil.value = android.os.SystemClock.elapsedRealtime() + notice.seconds * 1_000L
+                        // No automatic retry: the failed attempts may have been a stale saved password.
+                        reportInfo(
+                            "Login is locked out for ${notice.seconds} s after failed attempts. Log in again after that." +
+                                if (autoLogin.value) " Auto-login is skipped while the lockout lasts." else "",
+                        )
+                    }
+                    is ConsoleNotice.SessionExpired -> _reloginOffer.value = true
+                    // The device ended the console session but the pipe keeps the link: don't
+                    // re-attach on our own (it would loop) until the pipe's next ready. On the
+                    // console stream that reply is about another session: this one ends as CLOSE 2.
+                    ConsoleNotice.ConsoleSessionEnded -> if (!ble.consoleOnPhoneLink) latchUserDetach()
+                    else -> Unit
+                }
+            }
+        }
+        // Follows the connection that actually started (attach, direct, or a direct connect that
+        // was routed to the pipe), whoever started it.
+        viewModelScope.launch {
+            ble.deviceInfo.collect { info -> if (info != null) _lastSessionViaPipe.value = info.viaPipe }
+        }
         // Declare secure mode synchronously (before the async key load) so a connection waits
         // for the PSK instead of racing it to plaintext.
         ble.setSecureExpected(channelSecret.hasCiphertext())
@@ -659,6 +846,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                 // was lost on reinstall). Don't silently fall back to plaintext — flag it so the
                 // user is told to re-enter, instead of a baffling "device ignores everything".
                 channelSecret.hasCiphertext() -> {
+                    ble.setSecureLocked(true)
                     _secureChannelLocked.value = true
                     reportError(
                         "🔒 Secure channel is configured but its saved passphrase couldn't be " +
@@ -679,6 +867,69 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
      *  in-memory `lastDevice` that [reconnect] relies on, so this still works after a cold start). */
     fun connectAddress(address: String) = ble.connect(address)
 
+    /**
+     * Attach the console to the relay pipe's live link (the Devices entry, the widget, RECONNECT,
+     * the OTA return). An explicit attach also lifts a "Detach console" for this pipe session.
+     */
+    fun attachConsole() {
+        val link = PhonePipe.consoleLink.value
+        if (link == null) {
+            reportError(
+                "The phone link has not reached HardwareOne right now. Start the phone link and wait until " +
+                    "it is ready, or tap SCAN for a direct connection.",
+            )
+            return
+        }
+        detachedPipeSession = 0L
+        autoAttachSuppressed = false
+        ble.attach(link)
+    }
+
+    /** "Detach console": log out and close the console only. The pipe keeps its link. */
+    fun detachConsole() {
+        latchUserDetach()
+        ble.detach()
+    }
+
+    /** Keep auto-attach off for the current pipe session (until it leaves ready). */
+    private fun latchUserDetach() {
+        detachedPipeSession = PhonePipe.consoleLink.value?.session ?: 0L
+    }
+
+    /** Keep auto-attach off for pipe [session] (0 = unknown: the current one). */
+    private fun latchPipeSession(session: Long) {
+        if (session == 0L) latchUserDetach() else detachedPipeSession = session
+    }
+
+    /**
+     * The setting, the latches and the passphrase allow an automatic attach to [link]. Checked
+     * before the settle delay; [shouldAutoAttach] adds the console's state after it.
+     */
+    private fun autoAttachWanted(link: PhonePipe.ConsoleLink): Boolean =
+        _openConsoleOnPipe.value && link.session != detachedPipeSession && !autoAttachSuppressed &&
+            // The phone link takes Secure Channel only: without a usable passphrase there is nothing to try.
+            channelSecret.hasCiphertext() && !ble.secureChannelLocked
+
+    private fun shouldAutoAttach(link: PhonePipe.ConsoleLink): Boolean =
+        autoAttachWanted(link) &&
+            connectionState.value.let { it is ConnectionState.Disconnected || it is ConnectionState.Failed }
+
+    private fun consoleStatus(
+        attached: Boolean,
+        state: ConnectionState,
+        linked: Boolean,
+        running: Boolean,
+        autoAttach: Boolean,
+        problem: AttachProblem?,
+    ): String = when {
+        attached && state is ConnectionState.Ready -> "Attached"
+        attached -> "Attaching…"
+        linked && problem != null -> "Not attached: ${problem.label}"
+        linked -> "Not attached"
+        running && autoAttach -> "Waiting for the phone link"
+        else -> "Off"
+    }
+
     /** Persist the current device snapshot to the home/lock-screen widget (connection, battery,
      *  identity, timestamp). Called on every state change and on the connected heartbeat. */
     private fun pushWidgetSnapshot() {
@@ -691,7 +942,9 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             context = getApplication(),
             connected = st is ConnectionState.Ready,
             name = info?.name ?: com.hardwareone.console.ble.deviceNameOrNull(st),
-            address = info?.address,
+            // Never the pipe device's address: on the phone link there is no address to keep.
+            address = info?.takeUnless { it.viaPipe }?.address,
+            viaPipe = info?.viaPipe,
             batteryPct = bat?.percentage ?: -1,
             charging = bat?.charging == true,
             hasBattery = bat?.available == true,
@@ -774,7 +1027,28 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         if (tier.isBlank() || connectionState.value !is ConnectionState.Ready) return
         ble.sendCommand("notifylevel $tier")
     }
-    fun reconnect() = ble.reconnect()
+    /**
+     * RECONNECT goes back to the last session's target. After a session over the phone link (or
+     * with no direct device known) that is the pipe's link: attach while it is up, else say what
+     * to do. After a direct session it is that device, even while the pipe holds another board's
+     * link; a direct connect to the pipe's own device is routed to the attach path by BleManager.
+     */
+    fun reconnect() {
+        when {
+            pipeTargetLast() && PhonePipe.consoleLink.value != null -> attachConsole()
+            _lastSessionViaPipe.value -> reportInfo(
+                if (pipeRunning.value) {
+                    "The console attaches once the phone link is ready."
+                } else {
+                    "Start the phone link to attach the console again, or tap SCAN for a direct connection."
+                },
+            )
+            else -> ble.reconnect()
+        }
+    }
+
+    /** The last session rode the pipe's link, or there is no direct device to go back to. */
+    private fun pipeTargetLast(): Boolean = _lastSessionViaPipe.value || !ble.hasLastDevice
     fun dismissSecureFailure() = ble.dismissSecureFailure()
     fun readStatus() = ble.readStatus()
 
@@ -824,15 +1098,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     //     old to have a registry at all. One wasted round-trip, then never again.
     //
     // Both reset on disconnect: which commands exist is a fact about the device we were talking
-    // to, and the next one may be a different board.
-
-    private val _capabilities = MutableStateFlow<com.hardwareone.console.ble.DeviceCapabilities?>(null)
-    val capabilities: StateFlow<com.hardwareone.console.ble.DeviceCapabilities?> = _capabilities.asStateFlow()
-
-    // Observable, not a plain Set: the nav greys entries out from this too, so Compose has to
-    // recompose when a verb is added.
-    private val _unsupportedCommands = MutableStateFlow<Set<String>>(emptySet())
-    val unsupportedCommands: StateFlow<Set<String>> = _unsupportedCommands.asStateFlow()
+    // to, and the next one may be a different board. Their state ([capabilities],
+    // [unsupportedCommands]) is declared ahead of init.
 
     /** Fetch the device's feature registry. Admin-gated, so this runs after login. */
     private fun loadCapabilities() {
@@ -876,7 +1143,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     private val toolGates = listOf(
         ToolGate("Sensors", com.hardwareone.console.ble.DeviceCapabilities.FEATURE_I2C, listOf("sensors", "devices")),
-        ToolGate("R1 Health", "r1health", listOf("healthstatus")),
+        ToolGate("R1 Health", "r1health", listOf("ring")),
         ToolGate("Camera", "camera", emptyList()),
         ToolGate("Microphone", "microphone", emptyList()),
         ToolGate("ESP-NOW", "espnow", emptyList()),
@@ -907,9 +1174,12 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- R1 Health -------------------------------------------------------------------
     //
-    // The ring talks to the ESP32 over the same BLE radio the phone is using, so it cannot be
-    // connected while the app is. Live vitals are therefore usually stale here, and the useful
-    // data is what the device already WROTE: the sensor log's r1_* columns.
+    // `ring health json` reports the ring and the logging around it. The ring is one of
+    // HardwareOne's glasses-mode accessories: with `blemode client` the ring, the glasses, the
+    // relay pipe and this console (attached over the phone link) run together, so its status can
+    // be live here (a build with fewer than four BLE central links gives the ring's slot to the
+    // pipe). With a direct connection (`openble`, server mode) the ring is not connected. The
+    // charts show what the device already WROTE: the sensor log's r1_* columns.
     //
     // The richer typed history (30 days of hourly HR/HRV/SpO2 aggregates, activity buckets,
     // sleep) is not reachable yet — R1_HealthHistoryStore exposes Stage/Tick/GetStatus and no
@@ -938,11 +1208,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     /** Status only — cheap, and the one part that stays true with the ring away. */
     fun refreshHealthStatus() {
         if (connectionState.value !is ConnectionState.Ready) return
-        if (!deviceSupports("r1health", "healthstatus")) {
+        if (!deviceSupports("r1health", "ring")) {
             _healthError.value = "This firmware was built without R1 Health support."
             return
         }
-        ble.sendCaptured("healthstatus json", TAG_HEALTH_STATUS)
+        ble.sendCaptured("ring health json", TAG_HEALTH_STATUS)
     }
 
     /**
@@ -956,7 +1226,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun loadHealthLog(path: String = DEFAULT_HEALTH_LOG) {
         if (connectionState.value !is ConnectionState.Ready || _healthBusy.value) return
-        if (!deviceSupports("r1health", "healthstatus")) {
+        if (!deviceSupports("r1health", "ring")) {
             _healthError.value = "This firmware was built without R1 Health support."
             return
         }
@@ -1051,7 +1321,17 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         // `battery` is registry-covered now, so a board without the monitor is known before the
         // first poll; the verb stays as the backstop for firmware predating that entry.
         if (!deviceSupports("battery", "batterystatus")) return
+        batteryFetchedAt = android.os.SystemClock.elapsedRealtime()
         ble.sendCaptured("batterystatus json", TAG_BATTERY)
+    }
+
+    /**
+     * The pages' battery poll: a fetch only when the last one is [BATTERY_POLL_MS] old. Each fetch
+     * is device traffic, and on the phone link every burst moves HardwareOne's link to its active
+     * connection parameters, so a short poll kept it flipping between fast and slow.
+     */
+    fun refreshBatteryIfDue() {
+        if (android.os.SystemClock.elapsedRealtime() - batteryFetchedAt >= BATTERY_POLL_MS) refreshBattery()
     }
 
     private fun onBatteryCapture(text: String, timedOut: Boolean) {
@@ -2309,7 +2589,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         writeOwner = owner
         fileOpCancelled = false
         _filesBusy.value = true
-        otaBatchChunks = OTA_BLE_BATCH_CHUNKS
+        otaBatchChunks = otaBatchCeiling()
         otaStallStrikes = 0
         otaCheckpointRetries = 0
         val member = when (owner) {
@@ -2396,7 +2676,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             }
         } else if (tag == TAG_OTA_WRITE_BATCH) {
             otaStallStrikes = 0
-            otaBatchChunks = (otaBatchChunks * 2).coerceAtMost(OTA_BLE_BATCH_CHUNKS)
+            otaBatchChunks = (otaBatchChunks * 2).coerceAtMost(otaBatchCeiling())
         }
 
         writeOffset = status.size
@@ -2443,6 +2723,10 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
      * caught by the very next checkpoint and simply re-sent. */
     private fun sendNextOtaBinaryBatch() {
         val bytes = writeBytes ?: return failOta("OTA package was released while uploading.")
+        if (ble.consoleOnPhoneLink) {
+            sendNextOtaPhoneLinkBatch(bytes)
+            return
+        }
         val capacity = ble.otaChunkCapacity()
         var offset = writeOffset.toInt().coerceIn(0, bytes.size)
         var sent = 0
@@ -2456,6 +2740,45 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             sent++
         }
         ble.sendCaptured("otawrite status", TAG_OTA_WRITE_BATCH, OTA_BLE_CHECKPOINT_TIMEOUT_MS)
+    }
+
+    /** Frames per OTA batch at most: 8 on the phone link's console stream, 20 on the GATT paths. */
+    private fun otaBatchCeiling(): Int =
+        if (ble.consoleOnPhoneLink) OTA_PHONE_LINK_IN_FLIGHT else OTA_BLE_BATCH_CHUNKS
+
+    /**
+     * [sendNextOtaBinaryBatch] on the phone link's console stream (firmware-009 §6.2 #1): at most
+     * [OTA_PHONE_LINK_IN_FLIGHT] BINARY records between checkpoints, because the stream's window is
+     * 4096 B and HardwareOne's ingress pool holds 8 records, so a ninth would only wait for credit.
+     * A frame refused for want of credit waits once for HardwareOne's next CREDIT; refused again
+     * (or the wait runs out), the batch ends early and the `otawrite status` checkpoint says where
+     * to resume, instead of failing the update.
+     */
+    private fun sendNextOtaPhoneLinkBatch(bytes: ByteArray) {
+        otaBatchJob?.cancel()
+        otaBatchJob = viewModelScope.launch {
+            val capacity = ble.otaChunkCapacity()
+            val limit = otaBatchChunks.coerceAtMost(OTA_PHONE_LINK_IN_FLIGHT)
+            var offset = writeOffset.toInt().coerceIn(0, bytes.size)
+            var sent = 0
+            while (offset < bytes.size && sent < limit) {
+                if (fileOpCancelled || writeBytes !== bytes) return@launch
+                val end = minOf(offset + capacity, bytes.size)
+                val chunk = bytes.copyOfRange(offset, end)
+                val credit = ble.consoleCredit.value
+                if (!ble.sendOtaChunk(offset.toLong(), chunk)) {
+                    val credited = kotlinx.coroutines.withTimeoutOrNull(OTA_PHONE_LINK_CREDIT_WAIT_MS) {
+                        ble.consoleCredit.first { it != credit }
+                    } != null
+                    if (fileOpCancelled || writeBytes !== bytes) return@launch
+                    if (!credited || !ble.sendOtaChunk(offset.toLong(), chunk)) break
+                }
+                offset = end
+                sent++
+            }
+            if (fileOpCancelled || writeBytes !== bytes) return@launch
+            ble.sendCaptured("otawrite status", TAG_OTA_WRITE_BATCH, OTA_BLE_CHECKPOINT_TIMEOUT_MS)
+        }
     }
 
     private fun startOtaManifestUpload() {
@@ -2642,7 +2965,15 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             repeat(OTA_RECONNECT_ATTEMPTS) {
                 if (!otaAwaitingReturn) return@launch
                 when (connectionState.value) {
-                    ConnectionState.Disconnected, is ConnectionState.Failed -> ble.reconnect()
+                    ConnectionState.Disconnected, is ConnectionState.Failed -> when {
+                        // Back over the pipe's link: attach to it, never a direct connect. Only when
+                        // the update ran over it (or no direct device is known): an S3 updated over
+                        // a direct link must not be swapped for the pipe's board.
+                        pipeTargetLast() && PhonePipe.consoleLink.value != null -> attachConsole()
+                        // The update ran over the pipe and its link is not back yet: wait for it.
+                        awaitingPipeLink.value -> Unit
+                        else -> ble.reconnect()
+                    }
                     is ConnectionState.Ready -> {
                         requestOtaMonitor()
                         return@launch
@@ -3875,7 +4206,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             _commandHistory.value = (listOf(command) + _commandHistory.value.filter { it != command }).take(20)
         }
         append(LogEntry("> ${maskIfLogin(command)}", LogEntry.Kind.OUTGOING))
-        ble.sendCommand(command)
+        // Typed input only: on the phone link it is sent again after a renewed session's login.
+        ble.sendCommand(command, resendOnRenewal = true)
     }
 
     /** Convenience login from the dialog (keeps the password out of the visible log). */
@@ -4046,6 +4378,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         channelSecret.put(pass)
         _secureChannelConfigured.value = true
         _secureChannelLocked.value = false
+        ble.setSecureLocked(false)
+        autoAttachSuppressed = false
         ble.setSecureExpected(true)
         viewModelScope.launch(Dispatchers.Default) { ble.setPsk(SecureChannel.derivePsk(pass)) }
         reportInfo("Secure-channel passphrase saved. It applies on the next connect.")
@@ -4055,6 +4389,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         channelSecret.clear()
         ble.setPsk(null)
         ble.setSecureExpected(false)
+        ble.setSecureLocked(false)
+        autoAttachSuppressed = false
         _secureChannelConfigured.value = false
         _secureChannelLocked.value = false
         reportInfo("Secure channel disabled (passphrase cleared).")
@@ -4078,6 +4414,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         const val BANNER_QUEUE_MAX = 5
         const val BANNER_MIN_MS = 1500
         const val BANNER_MAX_MS = 8000
+        /** Settle time between the pipe reaching ready and the console attaching to its link. */
+        const val PIPE_ATTACH_SETTLE_MS = 500L
         const val TAG_STATUS = "status"
         const val TAG_DEVICES = "devices"
         const val TAG_SENSORS = "sensors"
@@ -4085,8 +4423,9 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         const val TAG_CONTROL_MODULES = "controlmods"
         const val TAG_CONTROLS_PREFIX = "controls:"
         const val TAG_BATTERY = "battery"
+        const val BATTERY_POLL_MS = 120_000L
         const val TAG_FEATURES = "features"
-        const val TAG_HEALTH_STATUS = "healthstatus"
+        const val TAG_HEALTH_STATUS = "ringhealth"
         const val TAG_HEALTH_READ = "healthread"
         /** Where `healthlogging` writes by default (CAPTURE_DIR_SENSORS "/health.csv"). */
         const val DEFAULT_HEALTH_LOG = "/captures/sensors/health.csv"
@@ -4135,6 +4474,12 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         // plus whatever else shares that queue (battery poll, and the web
         // Bluetooth page's `bleinfo json` when a browser tab is open).
         const val OTA_BLE_BATCH_CHUNKS = 20
+        // On the phone link's console stream: at most 8 BINARY records in flight (firmware-009
+        // §6.2 #1). The window is 4096 B and HardwareOne's ingress pool holds 8 records, so frames
+        // 9 to 12 would always wait for credit; 8 × 493 B and the checkpoint fit one window.
+        const val OTA_PHONE_LINK_IN_FLIGHT = 8
+        // How long a frame refused for want of credit waits for HardwareOne's next CREDIT.
+        const val OTA_PHONE_LINK_CREDIT_WAIT_MS = 3_000L
         const val OTA_BLE_MAX_STALLS = 5 // consecutive no-progress checkpoints before giving up
         const val OTA_BLE_CHECKPOINT_RETRIES = 4 // a dropped query must not cost the transfer
         const val OTA_BLE_CHECKPOINT_RETRY_DELAY_MS = 2_000L // let the command queue drain first

@@ -138,7 +138,8 @@ private fun StatusBody(
     // The app↔device BLE link (app-side: connection properties + this session's traffic).
     deviceInfo?.let {
         SectionCard("BLE link") {
-            InfoRow("Address", it.address)
+            // The phone link has no address to show (and the pipe device's must never be shown).
+            if (it.viaPipe) InfoRow("Link", "via phone link") else InfoRow("Address", it.address)
             if (it.mtu > 0) InfoRow("MTU", it.mtu.toString())
             InfoRow("Secure", if (it.secure) "yes" else "no")
             InfoRow("RX", bytesLabel(traffic.rxBytes))

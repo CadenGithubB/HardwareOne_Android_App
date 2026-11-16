@@ -193,6 +193,15 @@ class SecureChannel(private val psk: ByteArray) {
         // secure channel, instead of going silent and leaving the app to time out.
         const val REJECT_NO_PASSPHRASE: Byte = 0x01 // device has no `blesecret` configured
         const val REJECT_AUTH_FAILED: Byte = 0x02   // wrong passphrase, or tampering/MITM
+        const val REJECT_NO_CHANNEL: Byte = 0x03    // DATA on a renewed console session: handshake again
+
+        /**
+         * True for the device's plaintext `SC_REJECT` "no channel" ([REJECT_NO_CHANNEL]): sent once
+         * per console session, in answer to a DATA frame, when that session holds no channel for us
+         * (it was ended or renewed while the link stayed up). Never a DATA frame (those start 0x10).
+         */
+        fun isNoChannelReject(msg: ByteArray): Boolean =
+            msg.size == 2 && msg[0] == T_REJECT && msg[1] == REJECT_NO_CHANNEL
         const val DIR_C2D = 0x00000000
         const val DIR_D2C = 0x00000001
         private const val NONCE_LEN = 16

@@ -124,6 +124,19 @@ class SecureChannelTest {
         assertFalse(SecureChannel.derivePsk("hunter2").contentEquals(SecureChannel.derivePsk("hunter3")))
     }
 
+    /** The firmware's scSendReject(SC_REJ_NO_CHANNEL): exactly [0x05, 0x03], sent in plaintext. */
+    @Test
+    fun noChannelRejectIsRecognisedExactly() {
+        assertTrue(SecureChannel.isNoChannelReject(byteArrayOf(0x05, 0x03)))
+        // The other reasons, a short or padded frame, and a DATA frame are not it.
+        assertFalse(SecureChannel.isNoChannelReject(byteArrayOf(0x05, 0x01)))
+        assertFalse(SecureChannel.isNoChannelReject(byteArrayOf(0x05, 0x02)))
+        assertFalse(SecureChannel.isNoChannelReject(byteArrayOf(0x05)))
+        assertFalse(SecureChannel.isNoChannelReject(byteArrayOf(0x05, 0x03, 0x00)))
+        assertFalse(SecureChannel.isNoChannelReject(byteArrayOf(0x10, 0x03)))
+        assertFalse(SecureChannel.isNoChannelReject(ByteArray(0)))
+    }
+
     companion object {
         private val INFO = "HW1-SC-v1".toByteArray(Charsets.US_ASCII)
 

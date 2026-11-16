@@ -66,7 +66,7 @@ class PipeTarget private constructor(val type: Int, private val bytes: ByteArray
          */
         fun parseUrl(url: String): PipeTarget {
             if (url.length > 384) throw Invalid("The URL is longer than the device accepts (384 characters).")
-            if (!url.startsWith("https://")) throw Invalid("The URL must start with lowercase https:// (the pipe never carries plain HTTP).")
+            if (!url.startsWith("https://")) throw Invalid("The URL must start with lowercase https:// (the phone link never carries plain HTTP).")
             if (url.any { it.code !in 0x21..0x7e }) throw Invalid("The URL may only contain printable ASCII without spaces (use the xn-- form of an international name).")
             val rest = url.substring(8)
             if (rest.any { it == '@' || it == '?' || it == '#' || it == '\\' }) throw Invalid("The URL must not contain user info, a query, a fragment or a backslash.")

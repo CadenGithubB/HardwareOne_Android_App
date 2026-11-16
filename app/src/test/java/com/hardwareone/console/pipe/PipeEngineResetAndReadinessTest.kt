@@ -16,8 +16,9 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Two [PipeEngine] rules around the inner HELLO_ACK and the best-effort RESET, driven through the
- * public engine API over the firmware's MTU-247 golden handshake
- * (`phone_secure_channel_v1_vectors.json`).
+ * public engine API over the firmware's MTU-247 golden handshake with inner protocol v2
+ * (`phone_secure_channel_v1_pipe_v2_vectors.json`; the phone wants the console and relays, so its
+ * HELLO_ACK flags are 3 as in the golden).
  *
  * - **The best-effort RESET is never waited for** (DECISIONS R7, R10). The disconnect follows
  *   [PipeEngine.RESET_GRACE_MS] after the RESET call started, from the watchdog thread, even while
@@ -145,9 +146,9 @@ class PipeEngineResetAndReadinessTest {
         rig.secure()
         rig.sendFragmentedHello(offer = 20)
         val expected = listOf(
-            "01 02 0000 00000000 0800 01 00 | 0102030405060708",
-            "01 02 0000 01000000 0800 00 00 | 1112131415161718",
-            "01 02 0000 02000000 0400 02 00 | 0200 1400",
+            "02 02 0000 00000000 0800 01 00 | 0102030405060708",
+            "02 02 0000 01000000 0800 00 00 | 1112131415161718",
+            "02 02 0000 02000000 0400 02 00 | 0303 1400",
         )
         for ((i, inner) in expected.withIndex()) {
             val index = 2 + i
@@ -235,6 +236,7 @@ class PipeEngineResetAndReadinessTest {
             gate = object : PipeGate {
                 override fun allowed(target: PipeTarget) = true
                 override fun vpnAvailable() = true
+                override fun consoleWanted() = true
             },
             onEnd = { ends += it },
             onStage = { _, stage -> stages += stage },

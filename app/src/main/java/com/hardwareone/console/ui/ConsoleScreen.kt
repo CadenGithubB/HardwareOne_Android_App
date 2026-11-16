@@ -81,6 +81,7 @@ fun ConsoleScreen(
     val commandHistory by vm.commandHistory.collectAsState()
     val authenticated by vm.authenticated.collectAsState()
     val currentUser by vm.currentUser.collectAsState()
+    val viaPipe by vm.attachedViaPipe.collectAsState()
 
     // rememberSaveable so a fold/unfold (or rotation) keeps the typed line.
     var input by rememberSaveable { mutableStateOf("") }
@@ -89,7 +90,7 @@ fun ConsoleScreen(
     val isCompact = widthSizeClass == WindowWidthSizeClass.Compact
 
     val header: @Composable () -> Unit = {
-        Header(nav = nav, state = state, authenticated = authenticated, user = currentUser)
+        Header(nav = nav, state = state, authenticated = authenticated, user = currentUser, viaPipe = viaPipe)
     }
     val logView: @Composable (Modifier) -> Unit = { m -> LogView(log, logTotal, m) }
     val inputBar: @Composable () -> Unit = {
@@ -161,6 +162,7 @@ private fun Header(
     state: ConnectionState,
     authenticated: Boolean,
     user: String?,
+    viaPipe: Boolean,
 ) {
     val hw = LocalHwColors.current
     Column(
@@ -171,7 +173,7 @@ private fun Header(
         AppHeader(nav)
         // Row 2: connection / login status, always on its own line.
         Text(
-            text = statusLabel(state, authenticated, user),
+            text = statusLabel(state, authenticated, user, viaPipe),
             color = statusColor(state, hw),
             style = MaterialTheme.typography.labelMedium,
             maxLines = 1,

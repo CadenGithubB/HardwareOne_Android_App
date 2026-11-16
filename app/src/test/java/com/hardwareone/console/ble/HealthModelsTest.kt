@@ -14,7 +14,7 @@ import org.junit.Test
  */
 class HealthModelsTest {
 
-    // --- healthstatus json ------------------------------------------------------------
+    // --- ring health json -------------------------------------------------------------
 
     @Test
     fun statusReadsLoggingConfigWithTheRingAway() {

@@ -158,9 +158,9 @@ fun SettingsScreen(
                     }
 
                     EntryCard(
-                        title = "BLE relay pipe",
+                        title = "Phone link",
                         summary = pipeSummary,
-                        description = "Carry the device's end-to-end encrypted relay traffic over Bluetooth when it is away from Wi-Fi, through WireGuard.",
+                        description = "An encrypted Bluetooth link from the device to this phone. With relay forwarding on, it carries the device's end-to-end encrypted relay traffic when it is away from Wi-Fi, through WireGuard.",
                         onOpen = onOpenPipe,
                     )
 

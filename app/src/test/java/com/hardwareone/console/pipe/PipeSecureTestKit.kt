@@ -52,16 +52,18 @@ import kotlin.concurrent.withLock
  *    can be injected, and `suspendFor()` moves the engine clock without real time passing.
  *  - [HeldScheduler]: a real watchdog that holds back timers of chosen delays until the test fires them.
  *
- * Fixture values come from hardwareone-idf `tools/ble_secure/fixtures/phone_secure_channel_v1_vectors.json`
+ * Fixture values come from hardwareone-idf `tools/ble_secure/fixtures/phone_secure_channel_v1_pipe_v2_vectors.json`
  * ([PipeFixture]). Destinations are documentation-only (RFC 5737, RFC 3849, example.com).
  */
 
-/** The firmware's golden MTU-247 transcript, `/pipe/phone_secure_channel_v1_vectors.json`. */
+/**
+ * The firmware's golden MTU-247 transcript with inner protocol v2,
+ * `/pipe/phone_secure_channel_v1_pipe_v2_vectors.json` (pinned in [V2Fixtures]). Its handshake and
+ * key fields are the frozen v1 golden's; its first DATA each way carries the v2 HELLO / HELLO_ACK
+ * (flags: CONSOLE_OFFERED; RELAY_ON | CONSOLE_WANTED).
+ */
 object PipeFixture {
-    private val json: JSONObject by lazy {
-        PipeFixture::class.java.getResourceAsStream("/pipe/phone_secure_channel_v1_vectors.json")!!
-            .use { JSONObject(String(it.readBytes(), Charsets.UTF_8)) }
-    }
+    private val json: JSONObject by lazy { V2Fixtures.golden }
 
     fun string(name: String): String = json.getString(name)
 
@@ -407,13 +409,25 @@ class FakeConnector : PipeConnector {
     }
 }
 
-/** The allowlist ([allow]), VPN prerequisite ([vpn]) and tunnel routes ([routed]), recorded. */
+/**
+ * The relay switch with its destination ([relay]), the allowlist ([allow]), VPN prerequisite
+ * ([vpn]), tunnel routes ([routed]) and the app's CONSOLE_WANTED with a device code ([console]),
+ * recorded.
+ */
 class FakeGate : PipeGate {
+    @Volatile var relay = true
+    @Volatile var console = false
     @Volatile var allow: (PipeTarget) -> Boolean = { true }
     @Volatile var vpn = true
     @Volatile var routed: (InetAddress) -> Boolean = { true }
     val seen = CopyOnWriteArrayList<PipeTarget>()
     val vpnChecks = AtomicInteger()
+    val relayChecks = AtomicInteger()
+
+    override fun relayAvailable(): Boolean {
+        relayChecks.incrementAndGet()
+        return relay
+    }
 
     override fun allowed(target: PipeTarget): Boolean {
         seen += target
@@ -426,6 +440,8 @@ class FakeGate : PipeGate {
     }
 
     override fun routes(address: InetAddress): Boolean = routed(address)
+
+    override fun consoleWanted(): Boolean = console
 }
 
 /**
@@ -633,6 +649,10 @@ class SecureRig(
     /** Every stream and session record the engine reported (the qualification log's input). */
     val streamRecords = CopyOnWriteArrayList<PipeStreamRecord>()
     val sessionRecords = CopyOnWriteArrayList<PipeSessionRecord>()
+    /** Every console handle the engine published, and null for every clear, in order. */
+    val consoles = CopyOnWriteArrayList<ConsoleStreamHandle?>()
+    /** Runs inside onConsole, under the engine lock (to set a listener at once, as the app's transport does). */
+    @Volatile var onConsoleHook: (ConsoleStreamHandle?) -> Unit = {}
 
     val engine: PipeEngine = PipeEngine(
         connector = connector,
@@ -649,6 +669,10 @@ class SecureRig(
         privateKey = { phoneKey?.copyOf() },
         executor = executor,
         watchdog = watchdog,
+        onConsole = { h ->
+            consoles += h
+            onConsoleHook(h)
+        },
     )
 
     /** The latest session. */

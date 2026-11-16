@@ -4,81 +4,27 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 
 /**
- * Firmware fixture X1, `phone_pipe_v1_sessions.json`, copied verbatim from hardwareone-idf
- * `tools/ble_secure/fixtures/` (SHA-256 checked below). It holds four complete HW1-PIPE-v1 sessions
- * at ATT MTU 64, 244, 247 and 517, written by the P4's production adapter (`BLE_PhoneGatt.cpp`,
- * `BLE_PhoneSecureChannel.h`, `BLE_PhonePipeCore.h`) against a scripted phone: CCCD, secure
- * handshake, pipe HELLO, stream 1 (IPv4, 1100 B up, 600 B down, PING both ways, FIN, CLOSE 0) and
- * stream 2 (DNS, 40 B up, 30 B down, CLOSE 1).
+ * Firmware fixture X1 v1, `phone_pipe_v1_sessions.json`, copied verbatim from hardwareone-idf
+ * `tools/ble_secure/fixtures/` (SHA-256 checked below): four complete HW1-PIPE-v1 sessions at ATT MTU
+ * 64, 244, 247 and 517, written by the P4's production adapter with inner protocol v1, frozen since
+ * firmware-003 and still pinned by the firmware (`test_phone_fixture_pins.py`).
  *
- * The P4 → phone values are replayed into Android's own [PipeSecureChannel] and [PipeSession],
- * wired by [Phone] the way [PipeEngine] wires them (see there). Android's entropy is
- * the fixture's: the phone private key and secure nonce, then the pipe HELLO_ACK nonce, then (only
- * if Android decides to PING) the fixture phone's PING cookie, all through [FakeRandom]. The PSK is
- * derived from the fixture's passphrase by [PipeSecret]. What the phone's *application* does (the
- * TCP connect completing, the 600 and 30 bytes the relay sends, its EOF) is TCP input; what
- * Android sends, and when, is decided by Android's own code.
+ * The app now speaks inner protocol v2 only (firmware-009 §6.1, A3): the byte-for-byte replays of
+ * these v1 sessions are retired, replaced by [PipeFixtureX1V2SessionsTest] on X1 v2. What still holds
+ * for v1, and is checked here:
  *
- * The fixture's `script` (five lines) says what that application does. [Script] parses it: every
- * line must match its expected wording exactly, its numbers must be the ones the fixture's frames
- * carry ([x1FramesFollowTheScript]), and the TCP input each replay applies (inferred from the phone
- * frames' opcodes by [applyApplication]) must equal the script's ([Script.application]).
- *
- * Two replays per session:
- *
- *  - **Aligned** ([replayAligned]): every phone → P4 value must equal the fixture's `value_hex`
- *    byte for byte, in order (outer counter, inner sequence, opcode, stream, flags and body
- *    included), interleaved with the P4 frames as in the fixture, and every P4 frame must be
- *    accepted and decrypt to its `inner_hex`. The replay is lock-step: when the fixture's next frame
- *    is the phone's, the phone clock runs until Android sends its own next value, and the P4 frames
- *    after it keep their fixture spacing from that moment (the P4 reacts to what it receives). Three
- *    places in the fixture rest on timing that Android's policy does not reproduce. The replay keeps
- *    the P4 frames and their order unchanged and adjusts only the environment, so that Android's
- *    own rules produce the same bytes; each adjustment is recorded and asserted:
- *     1. *Relay reads* follow the fixture phone's CREDITs: the relay socket accepts
- *        `limit − 4096` bytes (all 1024 B of stream 1's first window) when that CREDIT is due, and
- *        nothing else. Android credits any consumed progress after 512 B or 100 ms
- *        ([PipeWire.CREDIT_COALESCE_BYTES] / [PipeWire.CREDIT_COALESCE_MS]); the fixture phone
- *        credits once, after the whole first window, and never for the last 76 B of stream 1 or
- *        the 40 B of stream 2.
- *     2. *The phone's PING*: Android PINGs only after 5 s of RX idle with a live stream
- *        (android-002 Q11; the script's "five idle seconds"); the fixture phone PINGs 60 ms after
- *        the P4's CREDIT. The replay lets Android's clock run until its own idle rule fires: a
- *        literal 4,958 ms later at MTU 64/244/247 and 4,988 ms at MTU 517 (Android's first 50 ms
- *        tick 5,018 / 5,048 ms after that CREDIT, less the fixture's 60 ms).
- *     3. *The P4's PING*: the fixture puts 5,060 ms between the P4's PONG and its own idle PING.
- *        Android's 50 ms ticker would PING first (5,000 ms idle), so the replay delivers the P4's
- *        PING 4,999 ms after its PONG: 61 ms early, at every MTU.
- *    Apart from those, each wait is one engine tick (CREDIT and FIN are timer decisions) or one
- *    30 ms notification gap. Every wait and the 61 ms cut are asserted as literal values per MTU,
- *    and the replay takes its 5 s idle from the script, not from Android's constant
- *    ([PipeWire.PING_IDLE_MS] is asserted equal to it in [x1FramesFollowTheScript]), so a change to
- *    Android's PING rule fails the aligned replays instead of moving the adjustments with it.
- *
- *    *Not covered by the aligned replays: control-first TX ordering.* Android sends a queued
- *    control message before any DATA (android-003 §4). In X1's aligned timing no submission ever
- *    has a control message and sendable DATA ready together ([Phone.choices] is asserted empty), so
- *    the byte-for-byte comparison would not notice a DATA-first order; X1's frame order cannot
- *    produce that situation without moving the application's TCP input against the script. The
- *    rule is checked where it does arise: in the at-fixture-clock replays at MTU 64 and 244, where
- *    the 30 ms notification gap leaves a coalesced CREDIT and the next DATA frame of the relay's
- *    600 B ready at the same submission and Android sends the CREDIT (each such submission
- *    asserted, with its time and opcode), and in
- *    `PipeSessionStreamTest.dataAlternatesBetweenStreamsAndControlPrecedesTheNextDataFrame`.
- *  - **At the fixture's own clock** ([replayAtFixtureClock]): no adjustments, the relay reads every
- *    byte as it arrives. This records what Android really does with the P4's timing: it credits
- *    while the first window is still arriving, never sends the 60 ms PING, and therefore refuses
- *    the P4's PONG (an unsolicited PONG is a protocol error) and ends the session.
- *
- * The MTU-247 session's handshake and first DATA values must also equal the older golden transcript
- * `phone_secure_channel_v1_vectors.json`. Targets are the fixture's documentation-only values.
+ *  - the file itself: its pin, its stage-4 sizing, its script, and that it extends the frozen v1
+ *    golden transcript (`phone_secure_channel_v1_vectors.json`);
+ *  - the outer channel is unchanged: at every MTU Android's secure HELLO and CONFIRM are the
+ *    fixture's values byte for byte, and Android accepts the P4's handshake values;
+ *  - a v1 P4 is told so: its v1 pipe HELLO (header byte 1, two streams) gets, as Android's first and
+ *    only inner frame, exactly the version signal `01 25 0000 00000000 0200 03 00 | 0200` at outer
+ *    counter 1 (firmware-009 §5.4, §6.2 #8), and the session ends as a version mismatch.
  */
 class PipeFixtureX1SessionsTest {
 
@@ -164,12 +110,10 @@ class PipeFixtureX1SessionsTest {
 
     private companion object {
         const val RESOURCE = "/pipe/phone_pipe_v1_sessions.json"
-        /** firmware-003 §3 / firmware-004 §5 (`19ce9539…58c9`), unchanged across rounds 4 and 5. */
+        /** firmware-003 §3 / firmware-004 §5 (`19ce9539…58c9`), unchanged since and pinned by the firmware. */
         const val SHA256 = "19ce9539fdd676eefa3ad624625a6772a399c6e3662efe7c7bdf8585bfc758c9"
         /** Phone clock at the CCCD write: any elapsedRealtime-like value (0 means "not yet" to the engine). */
         const val BASE = 1_000_000L
-        /** How long a lock-step wait may run looking for Android's next value: more than the 5 s idle PING plus a tick and a gap. */
-        const val MAX_WAIT_MS = 6_000L
 
         val raw: ByteArray by lazy {
             PipeFixtureX1SessionsTest::class.java.getResourceAsStream(RESOURCE)?.use { it.readBytes() }
@@ -184,485 +128,22 @@ class PipeFixtureX1SessionsTest {
             val ok = PipeSecret.normalize(json.getString("passphrase_utf8")) as PipeSecret.Result.Ok
             PipeSecret.derivePsk(ok.bytes)
         }
+        /** The frozen v1 golden transcript (its handshake fields are also the v2 golden's). */
+        val golden: JSONObject get() = V2Fixtures.goldenV1
 
         fun fx(name: String): ByteArray = hex(json.getString(name))
         fun session(mtu: Int): FxSession = sessions.single { it.mtu == mtu }
-    }
-
-    // ---- Android's phone side, as PipeEngine assembles it ----------------------------------------
-
-    /**
-     * Android's phone side for one admitted session, built from the production classes the way
-     * [PipeEngine] wires them, without threads or Bluetooth, on a virtual elapsedRealtime clock
-     * (the engine's diagnostics hooks are left out; they send nothing):
-     *
-     *  - `begin` + `subscribed`: a fresh [PipeSecureChannel] whose HELLO is the first value; the
-     *    engine ticker runs every [PipeEngine.TICK_MS] from `begin` (`scheduleWithFixedDelay`).
-     *  - RX (`rxLocked`): the channel answers HELLO_ACK with CONFIRM; CONFIRM_ACK creates the
-     *    [PipeSession] at P = V − 25 with the same RNG; each DATA plaintext goes to
-     *    `PipeSession.receive` at the current time. Any failure ends the session ([ended]).
-     *  - Timers (`tick`): the 4.5 s handshake cap, then `PipeSession.tick`.
-     *  - Submission (`pump`): after every event, one value at a time, the next no sooner than
-     *    [PipeEngine.NOTIFY_INTERVAL_MS] after the previous; inner frames ≤ P, values ≤ V, sealed by
-     *    the channel and `accept`ed when submitted. Completions arrive at once with status 0.
-     *  - Admission (`admit`): the allowlist holds the fixture's two targets; the VPN is up.
-     *  - TCP side (`StreamIo`): [connect] is `connected()`, [tcpRead]/[tcpEof] are the reader
-     *    thread, [relayReads] is the writer thread (`downPeek` + `downConsumed`).
-     */
-    private class Phone(val mtu: Int, psk: ByteArray, privateKey: ByteArray, val random: FakeRandom, start: Long, private val allow: List<PipeTarget>) {
-        class Sent(val at: Long, val value: ByteArray, val inner: ByteArray?)
-
-        val valueLimit = PipeWire.valueLimit(mtu)
-        val frameLimit = PipeWire.frameLimit(mtu)
-        val channel = PipeSecureChannel(psk, random, privateKey)
-        var session: PipeSession? = null
-            private set
-        var now = start
-            private set
-        val sent = ArrayList<Sent>()
-        val admitted = ArrayList<PipeTarget>()
-        val outcomes = ArrayList<String>()
-        val relay = HashMap<Int, ByteArrayOutputStream>()
-        var ended: String? = null
-            private set
-        /**
-         * Every submission at which a control message was queued *and* some stream had DATA it could
-         * send (open, its OPEN_OK submitted, TCP bytes buffered, device credit left), as (ms after
-         * the CCCD write, the opcode Android chose). Where this list is non-empty Android's
-         * control-first rule decided the order.
-         */
-        val choices = ArrayList<Pair<Long, String>>()
-
-        private val origin = start
-        private val okSent = HashSet<Int>()
-        private var nextTick = start + PipeEngine.TICK_MS
-        private var handshakeTx: ByteArray? = null
-        private var subscribedAt = 0L
-        private var lastSubmitAt = Long.MIN_VALUE / 2
-        private var pumpAt: Long? = null
-        private val frame = ByteArray(PipeWire.VALUE_CAP)
-
-        /** The CCCD enable was answered: HELLO goes out at once. */
-        fun subscribe() {
-            handshakeTx = channel.hello()
-            subscribedAt = now
-            changed()
-        }
-
-        /** One RX write command. Returns the decrypted inner frame and the session's verdict (null in the handshake). */
-        fun write(value: ByteArray): Pair<ByteArray?, PipeSession.Rx?> {
-            check(ended == null) { "write after the session ended: $ended" }
-            var plain: ByteArray? = null
-            var verdict: PipeSession.Rx? = null
-            when (val r = channel.receive(value)) {
-                is PipeSecureChannel.Rx.Reply ->
-                    if (session == null && handshakeTx == null) handshakeTx = r.value else end("unexpected handshake reply")
-                PipeSecureChannel.Rx.Established ->
-                    if (session == null) {
-                        session = PipeSession(
-                            maxFrame = frameLimit,
-                            now = now,
-                            admit = { t -> admitted += t; if (t in allow) null else PipeError.TARGET_DENIED },
-                            random = random,
-                            outcome = { what, error, _ -> outcomes += "$what${error?.let { ":$it" } ?: ""}" },
-                        )
-                    } else end("second CONFIRM_ACK")
-                is PipeSecureChannel.Rx.Data -> {
-                    val s = session
-                    if (s == null) end("DATA before CONFIRM_ACK") else {
-                        plain = r.plaintext.copyOf()
-                        verdict = s.receive(r.plaintext, r.plaintext.size, now)
-                        if (s.state == PipeSession.State.FAILED) end("session failed: ${s.error}")
-                    }
-                }
-                is PipeSecureChannel.Rx.Rejected -> end("REJECT ${r.reason}")
-                PipeSecureChannel.Rx.Invalid -> end("channel refused the value")
-            }
-            changed()
-            return plain to verdict
-        }
-
-        fun connect(id: Int) {
-            assertTrue("connected($id) refused", session!!.connected(id, now))
-            changed()
-        }
-
-        fun tcpRead(id: Int, bytes: ByteArray) {
-            assertEquals("TCP read on stream $id", bytes.size, session!!.tcpRead(id, bytes, 0, bytes.size))
-            changed()
-        }
-
-        fun tcpEof(id: Int) {
-            session!!.tcpEof(id)
-            changed()
-        }
-
-        /** The relay socket accepts [n] bytes of stream [id] (all that is buffered when null). */
-        fun relayReads(id: Int, n: Int? = null) {
-            val s = session!!
-            val count = n ?: (s.find(id)?.downBuffered ?: 0)
-            if (count == 0) return
-            val buf = ByteArray(count)
-            assertEquals("bytes buffered for the relay on stream $id", count, s.downPeek(id, buf))
-            s.downConsumed(id, count)
-            relay.getOrPut(id) { ByteArrayOutputStream() }.write(buf)
-            changed()
-        }
-
-        /** Runs the engine's ticker and pumps up to [t], in time order. */
-        fun advanceTo(t: Long) {
-            require(t >= now) { "the phone clock never goes back ($now -> $t)" }
-            while (true) {
-                val p = pumpAt
-                val next = if (p != null && p <= nextTick) p else nextTick
-                if (next > t) break
-                now = next
-                if (p != null && next == p) pump() else tick()
-            }
-            now = t
-        }
-
-        /** Lets the phone clock run until Android submits one more value; returns how long that took, or null. */
-        fun runUntilSent(maxMs: Long): Long? {
-            val from = now
-            val count = sent.size
-            while (sent.size == count && ended == null) {
-                val p = pumpAt
-                val next = if (p != null && p <= nextTick) p else nextTick
-                if (next - from > maxMs) return null
-                now = next
-                if (p != null && next == p) pump() else tick()
-            }
-            return if (sent.size > count) sent[count].at - from else null
-        }
-
-        private fun changed() {
-            if (pumpAt == null) pumpAt = now
-            while (pumpAt.let { it != null && it <= now }) pump()
-        }
-
-        private fun tick() {
-            nextTick += PipeEngine.TICK_MS
-            if (ended != null) return
-            val s = session
-            if (s == null) {
-                if (subscribedAt > 0 && now - subscribedAt >= PipeEngine.HANDSHAKE_MS) end("handshake expired")
-                return
-            }
-            s.tick(now)
-            if (s.state == PipeSession.State.FAILED) {
-                end("session failed: ${s.error}")
-                return
-            }
-            if (pumpAt == null) pumpAt = now
-        }
-
-        private fun pump() {
-            pumpAt = null
-            if (ended != null) return
-            val gapEnd = lastSubmitAt + PipeEngine.NOTIFY_INTERVAL_MS
-            if (now < gapEnd) {
-                pumpAt = gapEnd
-                return
-            }
-            var inner: ByteArray? = null
-            val s = session
-            val value = if (s == null) {
-                handshakeTx?.also { handshakeTx = null } ?: return
-            } else {
-                val dataReady = s.streams.any {
-                    it.state == PipeSession.StreamState.OPEN && it.id in okSent && it.upBuffered > 0 && it.peerLimit > it.sent
-                }
-                val contended = s.queuedControl > 0 && dataReady
-                val n = s.peek(frame)
-                if (n == 0) return
-                if (n > frameLimit) return end("inner frame of $n B over P = $frameLimit")
-                inner = frame.copyOf(n)
-                val op = PipeOp.of(inner[1].toInt() and 0xff)
-                if (contended) choices += (now - origin) to (op?.name ?: "op ${inner[1]}")
-                if (op == PipeOp.OPEN_OK) okSent += u16(inner, 2)
-                channel.seal(inner) ?: return end("TX counter exhausted")
-            }
-            if (value.size > valueLimit) return end("value of ${value.size} B over V = $valueLimit")
-            s?.accept()
-            sent += Sent(now, value, inner)
-            lastSubmitAt = now
-            pumpAt = now + PipeEngine.NOTIFY_INTERVAL_MS
-        }
-
-        private fun end(why: String) {
-            if (ended == null) ended = why
-            pumpAt = null
-        }
-    }
-
-    // ---- Replays ----------------------------------------------------------------------------
-
-    private class Replay(val fx: FxSession, val phone: Phone) {
-        /** Every way Android's output differed from the fixture (empty = byte for byte). */
-        val mismatches = ArrayList<String>()
-        /** Lock-step waits for Android's own timers, by fixture frame: (index, ms). */
-        val waits = ArrayList<Pair<Int, Long>>()
-        /** P4 frames delivered earlier than the fixture's spacing (adjustment 3): (index, ms). */
-        val capped = ArrayList<Pair<Int, Long>>()
-        /** Relay reads that followed a fixture CREDIT (adjustment 1): (index, bytes). */
-        val reads = ArrayList<Pair<Int, Int>>()
-        /** The application input applied, in order, in [Script.application]'s notation. */
-        val app = ArrayList<String>()
-        /** P4 frame index → Android's verdict, for every P4 DATA value delivered. */
-        val verdicts = LinkedHashMap<Int, PipeSession.Rx?>()
-        /** The first P4 frame Android refused (the replay stops there), or null. */
-        var refused: Fx? = null
-    }
-
-    private fun targets(): List<PipeTarget> {
-        val t = json.getJSONObject("targets")
-        val s1 = t.getJSONObject("stream_1")
-        val s2 = t.getJSONObject("stream_2")
-        val ipv4 = java.net.InetAddress.getByName(s1.getString("ipv4")).address
-        val dns = ascii(s2.getString("dns"))
-        return listOf(
-            PipeTarget.fromWire(s1.getInt("address_type"), ipv4, 0, ipv4.size, s1.getInt("port"))!!,
-            PipeTarget.fromWire(s2.getInt("address_type"), dns, 0, dns.size, s2.getInt("port"))!!,
-        )
-    }
-
-    private fun newPhone(fx: FxSession, start: Long): Phone {
-        val cookie = fx.phoneFrames.firstOrNull { it.op == "PING" }?.body ?: hex("00000000")
-        val random = FakeRandom(fx("phone_nonce_hex"), hex(json.getJSONObject("pipe_nonces").getString("phone_hex")), cookie)
-        return Phone(fx.mtu, psk, fx("phone_private_key_hex"), random, start, targets())
-    }
-
-    /**
-     * The TCP input a fixture phone frame implies, applied when the replay reaches it and recorded
-     * in [Replay.app] (checked against [Script.application]).
-     */
-    private fun applyApplication(r: Replay, f: Fx, creditReads: Boolean, consumed: MutableMap<Int, Long>) {
-        val p = r.phone
-        val id = f.stream ?: return
-        when (f.op) {
-            "OPEN_OK" -> {
-                p.connect(id)
-                r.app += "connect $id"
-            }
-            "DATA" -> {
-                // The relay's bytes for a run of phone DATA frames arrive in one TCP read at the run's start.
-                val frames = r.fx.frames
-                val at = frames.indexOf(f)
-                if (at > 0 && !frames[at - 1].fromP4 && frames[at - 1].op == "DATA" && frames[at - 1].stream == id) return
-                val run = ByteArrayOutputStream()
-                var k = at
-                while (k < frames.size && !frames[k].fromP4 && frames[k].op == "DATA" && frames[k].stream == id) run.write(frames[k++].body!!)
-                p.tcpRead(id, run.toByteArray())
-                r.app += "tcp $id ${run.size()}"
-            }
-            "FIN" -> {
-                p.tcpEof(id)
-                r.app += "eof $id"
-            }
-            // The fixture phone's CREDIT is consumed + window (script line 2): the relay consumed limit − window.
-            "CREDIT" -> if (creditReads) {
-                val target = u32(f.body!!, 0) - script.creditWindow
-                val n = (target - (consumed[id] ?: 0L)).toInt()
-                if (n > 0) {
-                    p.relayReads(id, n)
-                    consumed[id] = target
-                    r.reads += f.i to n
-                    r.app += "relay $id $n"
-                }
-            }
-        }
-    }
-
-    /** Compares one phone value with its fixture frame: the whole value, then each field for the report. */
-    private fun compare(r: Replay, f: Fx, got: Phone.Sent?) {
-        if (got == null) {
-            r.mismatches += "MTU ${r.fx.mtu} $f: Android sent nothing (expected ${describe(f.value, f.inner)})"
-            return
-        }
-        if (got.value.contentEquals(f.value)) {
-            // Equal values imply equal fields; check the decoded ones anyway so a fixture typo cannot hide.
-            if (f.counter != null) {
-                assertEquals("$f outer counter", f.counter, counterOf(got.value))
-                assertArrayEquals("$f inner frame", f.inner, got.inner)
-                assertEquals("$f inner seq", f.seq, u32(got.inner!!, 4))
-                assertEquals("$f opcode", f.op, PipeOp.of(got.inner[1].toInt() and 0xff)?.name)
-                assertEquals("$f stream", f.stream, u16(got.inner, 2))
-                assertEquals("$f flags", f.flags, got.inner[10].toInt() and 0xff)
-                assertArrayEquals("$f body", f.body, got.inner.copyOfRange(12, got.inner.size))
-            }
-            return
-        }
-        r.mismatches += "MTU ${r.fx.mtu} $f: expected ${describe(f.value, f.inner)}, Android sent ${describe(got.value, got.inner)}"
-    }
-
-    /**
-     * The aligned replay (class KDoc): lock-step with the fixture, the three documented environment
-     * adjustments, everything compared byte for byte.
-     */
-    private fun replayAligned(fx: FxSession): Replay {
-        var offset = BASE
-        val phone = newPhone(fx, fx.frames[0].t + offset)
-        val r = Replay(fx, phone)
-        val consumed = HashMap<Int, Long>()
-        var cursor = 0
-        var lastP4: Fx? = null
-        var lastRxAt = 0L
-        var pingSinceLastP4 = false
-        for (f in fx.frames) {
-            if (f.fromP4) {
-                if (f.kind == "cccd_enable") {
-                    assertEquals("CCCD value", "0100", toHex(f.value))
-                    phone.subscribe()
-                    continue
-                }
-                // Adjustment 3: never the script's 5 s of RX idle with a live stream unless the fixture
-                // phone PINGs in it. The 5 s is the script's, not Android's constant (class KDoc).
-                val live = (phone.session?.liveStreams ?: 0) > 0
-                if (lastP4 != null && !pingSinceLastP4 && live && f.t + offset - lastRxAt >= script.idleMs) {
-                    val cut = f.t + offset - lastRxAt - (script.idleMs - 1)
-                    offset -= cut
-                    r.capped += f.i to cut
-                }
-                phone.advanceTo(f.t + offset)
-                if (phone.sent.size > cursor) {
-                    phone.sent.drop(cursor).forEach { r.mismatches += "MTU ${fx.mtu}: before $f Android also sent ${describe(it.value, it.inner)}" }
-                    cursor = phone.sent.size
-                }
-                val (plain, verdict) = phone.write(f.value)
-                if (f.inner != null) {
-                    r.verdicts[f.i] = verdict
-                    assertArrayEquals("$f decrypts to the fixture's inner frame", f.inner, plain)
-                }
-                if (phone.ended != null || (f.inner != null && verdict != PipeSession.Rx.ACCEPTED)) {
-                    r.refused = f
-                    r.mismatches += "MTU ${fx.mtu} $f: Android refused it ($verdict, ${phone.ended})"
-                    return r
-                }
-                lastP4 = f
-                lastRxAt = phone.now
-                pingSinceLastP4 = false
-            } else {
-                if (f.op == "PING") pingSinceLastP4 = true
-                phone.advanceTo(f.t + offset)
-                applyApplication(r, f, creditReads = true, consumed = consumed)
-                if (phone.sent.size == cursor) {
-                    val waited = phone.runUntilSent(MAX_WAIT_MS)
-                    if (waited != null) {
-                        offset += waited
-                        r.waits += f.i to waited
-                    }
-                }
-                compare(r, f, phone.sent.getOrNull(cursor))
-                if (cursor < phone.sent.size) cursor++
-            }
-        }
-        // After the last frame: nothing else is due (both streams retired) and the session stays up
-        // for twice the script's idle period.
-        phone.advanceTo(phone.now + 2 * script.idleMs)
-        phone.sent.drop(cursor).forEach { r.mismatches += "MTU ${fx.mtu}: after the last frame Android also sent ${describe(it.value, it.inner)}" }
-        return r
-    }
-
-    /**
-     * The P4 frames at their own fixture times (phone clock = P4 clock + [BASE]), no adjustments:
-     * the relay reads each byte as it arrives, and the application events happen at the fixture
-     * phone's times. Stops at the first P4 frame Android refuses.
-     */
-    private fun replayAtFixtureClock(fx: FxSession): Replay {
-        val phone = newPhone(fx, fx.frames[0].t + BASE)
-        val r = Replay(fx, phone)
-        for (f in fx.frames) {
-            phone.advanceTo(f.t + BASE)
-            if (!f.fromP4) {
-                applyApplication(r, f, creditReads = false, consumed = HashMap())
-                continue
-            }
-            if (f.kind == "cccd_enable") {
-                phone.subscribe()
-                continue
-            }
-            val (plain, verdict) = phone.write(f.value)
-            if (f.inner != null) {
-                r.verdicts[f.i] = verdict
-                assertArrayEquals("$f decrypts to the fixture's inner frame", f.inner, plain)
-            }
-            if (phone.ended != null || (f.inner != null && verdict != PipeSession.Rx.ACCEPTED)) {
-                r.refused = f
-                return r
-            }
-            if (f.op == "DATA") phone.relayReads(f.stream!!)
-        }
-        return r
-    }
-
-    // ---- Shared assertions --------------------------------------------------------------------
-
-    /**
-     * The aligned replay of [mtu] in full: every phone value byte for byte, every P4 frame
-     * accepted, the session's end state, the script's application input, and exactly the three
-     * documented adjustments. [waits] is every lock-step wait, (fixture frame, ms), as a literal:
-     * the CREDIT and FIN each wait for Android's next 50 ms tick, each DATA frame after the first
-     * of a run waits out the 30 ms notification gap (the fixture phone sends them 1 ms apart), and
-     * the phone PING waits for Android's 5 s idle rule (adjustment 2).
-     */
-    private fun assertAligned(mtu: Int, waits: List<Pair<Int, Long>>): Replay {
-        val fx = session(mtu)
-        val r = replayAligned(fx)
-        val p = r.phone
-        assertEquals("MTU $mtu: Android's values differ from X1:\n" + r.mismatches.joinToString("\n"), emptyList<String>(), r.mismatches)
-        assertEquals("every phone frame was compared", fx.phoneFrames.size, p.sent.size)
-        assertEquals("phone values, in order", fx.phoneFrames.map { toHex(it.value) }, p.sent.map { toHex(it.value) })
-        assertEquals("every P4 DATA value accepted", fx.frames.filter { it.fromP4 && it.inner != null }.associate { it.i to PipeSession.Rx.ACCEPTED }, r.verdicts)
-
-        // Interleaving is part of the comparison: at each P4 frame Android had sent exactly the
-        // phone values the fixture puts before it (anything extra is a mismatch above).
-
-        // End state: READY, both streams retired by the P4, nothing failed, nothing left to send.
-        val s = p.session!!
-        assertNull(p.ended)
-        assertEquals(PipeSession.State.READY, s.state)
-        assertEquals(PipeSecureChannel.State.ESTABLISHED, p.channel.state)
-        assertEquals(0, s.liveStreams)
-        assertEquals(fx.frames.count { it.fromP4 && it.inner != null }.toLong(), s.rxSequence)
-        assertEquals(fx.phoneFrames.count { it.inner != null }.toLong(), s.txSequence)
-        assertEquals(targets(), p.admitted)
-        assertEquals(listOf("PEER_CLOSE", "PEER_CLOSE"), p.outcomes)
-        assertEquals("RNG draws: secure nonce, HELLO_ACK nonce, PING cookie", 3, p.random.calls)
-        // The application input is the script's, in order.
-        assertEquals("application input (script)", script.application(), r.app)
-        // Adjustment 1: the relay read exactly the first window of stream 1, once.
-        val credit = fx.phoneFrames.single { it.op == "CREDIT" }
-        assertEquals(listOf(credit.i to 1024), r.reads)
-        assertEquals(1024, p.relay.getValue(1).size())
-        assertEquals(setOf(1), p.relay.keys)
-        // The relay's bytes are the P4's first 1024 B of stream 1, in order.
-        val upload = ByteArrayOutputStream().also { o -> fx.frames.filter { it.fromP4 && it.op == "DATA" && it.stream == 1 }.forEach { o.write(it.body!!) } }.toByteArray()
-        assertEquals(1100, upload.size)
-        assertArrayEquals(upload.copyOf(1024), p.relay.getValue(1).toByteArray())
-        // Adjustment 2 and every other wait, as literals. The one long wait is the phone PING,
-        // whose preceding P4 frame is the CREDIT 1624 (60 ms before it in the fixture).
-        assertEquals("lock-step waits (fixture frame, ms)", waits, r.waits)
-        val ping = fx.phoneFrames.single { it.op == "PING" }
-        assertEquals(listOf(ping.i), r.waits.filter { it.second > 1_000 }.map { it.first })
-        assertEquals(listOf("CREDIT", 60L), fx.frames[ping.i - 1].let { listOf(it.op, ping.t - it.t) })
-        // Adjustment 3: the P4's PING, and only it, was delivered 61 ms early: 4,999 ms after its
-        // PONG instead of the fixture's 5,060.
-        val p4Ping = fx.frames.single { it.fromP4 && it.op == "PING" }
-        assertEquals(listOf("PONG", 5_060L), fx.frames[p4Ping.i - 1].let { listOf(it.op, p4Ping.t - it.t) })
-        assertEquals("P4 frames delivered early (fixture frame, ms)", listOf(p4Ping.i to 61L), r.capped)
-        // Control-first ordering is never decisive here (class KDoc): nothing to choose between.
-        assertEquals("submissions with control and DATA both ready", emptyList<Pair<Long, String>>(), p.choices)
-        return r
+        fun goldenBytes(name: String): ByteArray = hex(golden.getString(name))
     }
 
     // ---- Tests ------------------------------------------------------------------------------
 
     /**
      * The resource is the firmware file byte for byte, its sizing fields are the stage-4 rule
-     * (V = min(MTU − 3, 512), P = V − 25, DATA body ≤ P − 12), its constants are the golden
-     * transcript's, Android derives the same PSK from its passphrase, and the MTU-247 session opens
-     * with exactly the golden's handshake and first DATA values in both directions.
+     * (V = min(MTU − 3, 512), P = V − 25, DATA body ≤ P − 12), its inner frames are v1 (header byte
+     * 1), its constants are the frozen v1 golden transcript's, Android derives the same PSK from its
+     * passphrase, and the MTU-247 session opens with exactly the v1 golden's handshake and first DATA
+     * values in both directions.
      */
     @Test
     fun x1IsTheFirmwareFileAndExtendsTheGoldenTranscript() {
@@ -681,32 +162,32 @@ class PipeFixtureX1SessionsTest {
                 val inner = f.inner!!
                 assertEquals("$f counter", f.counter, counterOf(f.value))
                 assertEquals("$f size", inner.size + PipeWire.SECURE_OVERHEAD, f.value.size)
-                assertEquals("$f header", listOf(1, f.op, f.stream, f.seq, f.body!!.size, f.flags, 0),
+                assertEquals("$f header (inner v1)", listOf(1, f.op, f.stream, f.seq, f.body!!.size, f.flags, 0),
                     listOf(inner[0].toInt(), PipeOp.of(inner[1].toInt() and 0xff)?.name, u16(inner, 2), u32(inner, 4), u16(inner, 8), inner[10].toInt() and 0xff, inner[11].toInt()))
                 assertArrayEquals("$f body", f.body, inner.copyOfRange(PipeWire.HEADER, inner.size))
             }
         }
-        assertEquals(toHex(PipeFixture.psk), toHex(psk))
+        assertEquals(golden.getString("psk_hex"), toHex(psk))
         for (name in listOf(
             "psk_hex", "phone_private_key_hex", "phone_public_key_hex", "device_private_key_hex", "device_public_key_hex",
             "phone_nonce_hex", "device_nonce_hex", "shared_secret_hex", "phone_to_p4_key_hex", "p4_to_phone_key_hex",
-        )) assertEquals(name, PipeFixture.string(name), json.getString(name))
-        assertEquals(PipeFixture.string("passphrase_utf8"), json.getString("passphrase_utf8"))
-        assertEquals(PipeFixture.string("label_ascii"), json.getString("label_ascii"))
-        assertEquals(PipeFixture.long("pbkdf2_iterations"), json.getLong("pbkdf2_iterations"))
+        )) assertEquals(name, golden.getString(name), json.getString(name))
+        assertEquals(golden.getString("passphrase_utf8"), json.getString("passphrase_utf8"))
+        assertEquals(golden.getString("label_ascii"), json.getString("label_ascii"))
+        assertEquals(golden.getLong("pbkdf2_iterations"), json.getLong("pbkdf2_iterations"))
 
         val f = session(247).frames
-        assertEquals(247, vectorInt("att_mtu"))
-        assertEquals(vector("hello_hex").toList(), f[1].value.toList())
-        assertEquals(vector("hello_ack_hex").toList(), f[2].value.toList())
-        assertEquals(vector("confirm_hex").toList(), f[3].value.toList())
-        assertEquals(vector("confirm_ack_hex").toList(), f[4].value.toList())
-        assertEquals(vector("p4_to_phone_data_hex").toList(), f[5].value.toList())
-        assertEquals(vector("p4_to_phone_plaintext_hello_hex").toList(), f[5].inner!!.toList())
-        assertEquals(vector("phone_to_p4_data_hex").toList(), f[6].value.toList())
-        assertEquals(vector("phone_to_p4_plaintext_hello_ack_hex").toList(), f[6].inner!!.toList())
-        assertEquals(vectorInt("data_counter_each_direction").toLong(), f[5].counter)
-        assertEquals(vectorInt("data_counter_each_direction").toLong(), f[6].counter)
+        assertEquals(247, golden.getInt("att_mtu"))
+        assertEquals(goldenBytes("hello_hex").toList(), f[1].value.toList())
+        assertEquals(goldenBytes("hello_ack_hex").toList(), f[2].value.toList())
+        assertEquals(goldenBytes("confirm_hex").toList(), f[3].value.toList())
+        assertEquals(goldenBytes("confirm_ack_hex").toList(), f[4].value.toList())
+        assertEquals(goldenBytes("p4_to_phone_data_hex").toList(), f[5].value.toList())
+        assertEquals(goldenBytes("p4_to_phone_plaintext_hello_hex").toList(), f[5].inner!!.toList())
+        assertEquals(goldenBytes("phone_to_p4_data_hex").toList(), f[6].value.toList())
+        assertEquals(goldenBytes("phone_to_p4_plaintext_hello_ack_hex").toList(), f[6].inner!!.toList())
+        assertEquals(golden.getInt("data_counter_each_direction").toLong(), f[5].counter)
+        assertEquals(golden.getInt("data_counter_each_direction").toLong(), f[6].counter)
     }
 
     /**
@@ -776,139 +257,42 @@ class PipeFixtureX1SessionsTest {
     }
 
     /**
-     * MTU 64 (V 61, P 36, DATA body 24): the smallest link. HELLO_ACK fits one frame, the P4's
-     * 1100 B arrive as 46 DATA frames, Android's 600 B leave as 25, stream 2's DNS OPEN arrives in
-     * two fragments and its 30 B leave as 24 + 6. Aligned replay: every phone value byte for byte.
-     * Waits: CREDIT (frame 52) 15 ms; the 24 DATA frames after the first of the 600 B (58–81) and
-     * the 6 B second fragment on stream 2 (96) 29 ms each; PING (83) 4,958 ms; FIN (87) 9 ms.
+     * The outer channel is unchanged and a v1 P4 hears the version signal, at every MTU: Android's
+     * secure HELLO and CONFIRM are the fixture's values byte for byte; once CONFIRM_ACK verifies,
+     * the P4's v1 pipe HELLO (header byte 1, two streams, no flags) is refused as a version mismatch,
+     * and Android's first and only inner frame is exactly the v1-header version signal at outer
+     * counter 1; nothing else follows. At MTU 247 that value is X2 v2's `version_reset_v1_header`.
      */
     @Test
-    fun mtu64SessionIsByteForByte() {
-        assertAligned(64, listOf(52 to 15L) + (58..81).map { it to 29L } + listOf(83 to 4_958L, 87 to 9L, 96 to 29L))
+    fun aV1P4GetsTheUnchangedHandshakeAndThenTheVersionSignalAtEveryMtu() {
+        for (s in sessions) {
+            val m = "MTU ${s.mtu}"
+            val phone = V2Phone(s.mtu, psk, fx("phone_private_key_hex"), FakeRandom(fx("phone_nonce_hex"), hex(json.getJSONObject("pipe_nonces").getString("phone_hex"))),
+                BASE, emptyList())
+            val hello = s.frames.first { it.fromP4 && it.op == "HELLO" }
+            assertEquals("$m: the P4's v1 HELLO", listOf(1, 2, 0), listOf(hello.inner!![0].toInt(), hello.inner[12 + 8].toInt(), hello.inner[12 + 9].toInt()))
+            for (f in s.frames.takeWhile { it.i <= hello.i }) {
+                phone.advanceTo(f.t + BASE)
+                if (!f.fromP4) continue
+                if (f.kind == "cccd_enable") phone.subscribe() else phone.write(f.value)
+            }
+            phone.runFor(1_000)
+            val expectedHandshake = s.frames.filter { !it.fromP4 && it.inner == null }.map { toHex(it.value) }
+            assertEquals("$m: HELLO and CONFIRM are the fixture's", expectedHandshake, phone.sent.take(2).map { toHex(it.value) })
+            assertEquals("$m: one value after the handshake", 3, phone.sent.size)
+            val signal = phone.sent[2]
+            assertEquals("$m", toHex(PipeWire.VERSION_SIGNAL), toHex(signal.inner!!))
+            assertEquals("$m", "0125000000000000020003000200", toHex(signal.inner))
+            assertEquals("$m: the first secure DATA value", 1L, counterOf(signal.value))
+            assertEquals("$m", PipeError.UNSUPPORTED_VERSION, phone.endError)
+            assertTrue("$m", phone.session!!.versionMismatch)
+            if (s.mtu == 247) {
+                val v2 = V2Fixtures.x2.getJSONArray("vectors").let { a -> List(a.length()) { a.getJSONObject(it) } }
+                    .single { it.getString("id") == "version_reset_v1_header" }
+                assertEquals(v2.getJSONArray("frames").getJSONObject(0).getString("value_hex"), toHex(signal.value))
+            }
+        }
     }
-
-    /**
-     * MTU 244 (V 241, P 216, body 204), the P4's G2-mode request: aligned replay, byte for byte.
-     * Waits: CREDIT 25 ms, two DATA gaps of 29 ms, PING 4,958 ms, FIN 9 ms.
-     */
-    @Test
-    fun mtu244SessionIsByteForByte() {
-        assertAligned(244, listOf(15 to 25L, 18 to 29L, 19 to 29L, 21 to 4_958L, 25 to 9L))
-    }
-
-    /**
-     * MTU 247 (V 244, P 219, body 207): aligned replay, byte for byte, and Android's handshake and
-     * first DATA values are also the older golden transcript's (`phone_secure_channel_v1_vectors.json`).
-     * Waits: CREDIT 5 ms, two DATA gaps of 29 ms, PING 4,958 ms, FIN 9 ms.
-     */
-    @Test
-    fun mtu247SessionIsByteForByteAndStartsWithTheGolden() {
-        val sent = assertAligned(247, listOf(14 to 5L, 17 to 29L, 18 to 29L, 20 to 4_958L, 24 to 9L)).phone.sent
-        assertEquals(vector("hello_hex").toList(), sent[0].value.toList())
-        assertEquals(vector("confirm_hex").toList(), sent[1].value.toList())
-        assertEquals(vector("phone_to_p4_data_hex").toList(), sent[2].value.toList())
-        assertEquals(vector("phone_to_p4_plaintext_hello_ack_hex").toList(), sent[2].inner!!.toList())
-    }
-
-    /**
-     * MTU 517 (V 512, P 487, body 475), the P4's standalone request: aligned replay, byte for byte.
-     * Waits: CREDIT 15 ms, one DATA gap of 29 ms, PING 4,988 ms (Android's tick phase lands 30 ms
-     * later here than at the other MTUs), FIN 9 ms.
-     */
-    @Test
-    fun mtu517SessionIsByteForByte() {
-        assertAligned(517, listOf(12 to 15L, 15 to 29L, 17 to 4_988L, 21 to 9L))
-    }
-
-    /**
-     * What Android does with the P4's own timing ([replayAtFixtureClock]: no adjustments, ticks
-     * every 50 ms from the CCCD write, each TCP connect completing at the fixture phone's OPEN_OK
-     * time, the relay reading every DATA byte as it arrives), written out in full for one session:
-     *
-     *  - HELLO, CONFIRM, HELLO_ACK and OPEN_OK are the fixture's values byte for byte.
-     *  - Android's next value carries the same outer counter and inner sequence as the fixture's
-     *    CREDIT, but Android sent it while the P4's first 1024 B were still arriving, with a lower
-     *    limit (512 B / 100 ms coalescing), and it keeps crediting as bytes are consumed:
-     *    [credits] is every CREDIT Android sent before the PONG, as (ms after the CCCD write,
-     *    limit = consumed + 4096). The fixture phone sends one, 5120.
-     *  - [choices] is every submission at which a control message and sendable DATA were ready
-     *    together, as (ms after the CCCD write, what Android sent): Android's control-first rule
-     *    decided each of them, the one place in X1 where it does (class KDoc).
-     *  - Android never sends the fixture phone's PING (it PINGs only after 5 s of RX idle), so the
-     *    P4's PONG is unsolicited: Android refuses that frame and the session fails with
-     *    BAD_PROTOCOL. Every P4 frame before it is accepted and decrypts to its `inner_hex`.
-     *  - The application input up to then is the script's stream-1 connect and its 600 B (no EOF
-     *    yet), and the relay, reading on arrival here, has read all 1100 B of the P4's upload.
-     */
-    private fun assertAtFixtureClock(mtu: Int, credits: List<Pair<Long, Long>>, choices: List<Pair<Long, String>>) {
-        val fx = session(mtu)
-        val r = replayAtFixtureClock(fx)
-        val p = r.phone
-        assertEquals("application input (script, up to the refusal)", listOf("connect 1", "tcp 1 ${script.phoneSends}"), r.app)
-        assertEquals("relay bytes on stream 1", mapOf(1 to script.upload1.toInt()), p.relay.mapValues { it.value.size() })
-        assertEquals("submissions with control and DATA both ready (ms, op sent)", choices, p.choices)
-        val pong = fx.frames.first { it.fromP4 && it.op == "PONG" }
-        assertEquals("the first refused P4 frame", pong.i, r.refused?.i)
-        assertEquals(PipeSession.Rx.REJECTED, r.verdicts[pong.i])
-        assertEquals("session failed: BAD_PROTOCOL", p.ended)
-        assertEquals("every earlier P4 DATA value accepted",
-            fx.frames.filter { it.fromP4 && it.inner != null && it.i < pong.i }.map { it.i },
-            r.verdicts.filterValues { it == PipeSession.Rx.ACCEPTED }.keys.toList())
-
-        val expected = fx.phoneFrames
-        val k = expected.indexOfFirst { it.op == "CREDIT" }
-        assertEquals("HELLO, CONFIRM, HELLO_ACK, OPEN_OK", listOf("secure_hello", "secure_confirm", "HELLO_ACK", "OPEN_OK"), expected.take(k).map { it.op ?: it.kind })
-        assertEquals(expected.take(k).map { toHex(it.value) }, p.sent.take(k).map { toHex(it.value) })
-
-        // The divergence: same counter, sequence, opcode and stream as the fixture's CREDIT, lower limit, earlier.
-        val fixtureCredit = expected[k]
-        val first = p.sent[k]
-        assertEquals("the fixture phone's single CREDIT", listOf(Op.CREDIT, 1, 5120L), listOf(fixtureCredit.inner!![1].toInt(), fixtureCredit.stream, u32(fixtureCredit.body!!, 0)))
-        assertEquals("Android's value in its place: counter, sequence, opcode, stream",
-            listOf(fixtureCredit.counter, fixtureCredit.seq, Op.CREDIT.toLong(), 1L),
-            listOf(counterOf(first.value), u32(first.inner!!, 4), first.inner[1].toLong(), u16(first.inner, 2).toLong()))
-        val lastWindowData = fx.frames.last { it.fromP4 && it.op == "DATA" && it.stream == 1 && it.i < fixtureCredit.i }
-        assertTrue("Android's first CREDIT (${first.at - BASE} ms) precedes the window's last DATA (${lastWindowData.t} ms)", first.at - BASE < lastWindowData.t)
-        val sentCredits = p.sent.drop(k).filter { it.inner!![1].toInt() == Op.CREDIT }.map { (it.at - BASE) to u32(it.inner!!, 12) }
-        assertEquals("Android's CREDITs (ms, limit)", credits, sentCredits)
-        assertTrue("no PING", p.sent.none { it.inner != null && it.inner[1].toInt() == Op.PING })
-        assertEquals("RNG draws: secure nonce and HELLO_ACK nonce only", 2, p.random.calls)
-    }
-
-    /**
-     * MTU 64 at the fixture's clock: a CREDIT every 100 ms of the 1.3 s upload, 15 in all. The last
-     * one (5196, queued at the 1,850 ms tick) and the second of the 600 B's 25 DATA frames are both
-     * ready when the 30 ms gap after the first DATA frame ends at 1,866 ms: Android sends the CREDIT.
-     */
-    @Test
-    fun mtu64AtTheFixtureClockCreditsEarlyAndRefusesTheUnsolicitedPong() = assertAtFixtureClock(
-        64,
-        listOf(
-            450L to 4168L, 550L to 4264L, 650L to 4336L, 750L to 4408L, 850L to 4504L, 950L to 4576L, 1050L to 4648L,
-            1150L to 4744L, 1250L to 4816L, 1350L to 4888L, 1450L to 4984L, 1550L to 5056L, 1650L to 5120L, 1750L to 5192L,
-            1866L to 5196L,
-        ),
-        listOf(1866L to "CREDIT"),
-    )
-
-    /**
-     * MTU 244 at the fixture's clock: 612 B consumed at the 450 ms tick, then 1024 and 1100. The
-     * CREDIT 5196 (queued at the 650 ms tick) and the 600 B's second DATA frame are both ready when
-     * the gap after the first DATA frame ends at 666 ms: Android sends the CREDIT.
-     */
-    @Test
-    fun mtu244AtTheFixtureClockCreditsEarlyAndRefusesTheUnsolicitedPong() =
-        assertAtFixtureClock(244, listOf(450L to 4708L, 550L to 5120L, 666L to 5196L), listOf(666L to "CREDIT"))
-
-    /** MTU 247 at the fixture's clock: 621 B consumed at the 450 ms tick, then all 1100, before the 600 B arrive. */
-    @Test
-    fun mtu247AtTheFixtureClockCreditsEarlyAndRefusesTheUnsolicitedPong() =
-        assertAtFixtureClock(247, listOf(450L to 4717L, 550L to 5196L), emptyList())
-
-    /** MTU 517 at the fixture's clock: 950 B consumed at the 400 ms tick, then all 1100, before the 600 B arrive. */
-    @Test
-    fun mtu517AtTheFixtureClockCreditsEarlyAndRefusesTheUnsolicitedPong() =
-        assertAtFixtureClock(517, listOf(400L to 5046L, 500L to 5196L), emptyList())
 
     // ---- Formatting ---------------------------------------------------------------------------
 
@@ -916,13 +300,5 @@ class PipeFixtureX1SessionsTest {
         var c = 0L
         for (k in 1..8) c = (c shl 8) or (value[k].toLong() and 0xff)
         return c
-    }
-
-    private fun describe(value: ByteArray, inner: ByteArray?): String {
-        if (inner == null || value.isEmpty() || value[0].toInt() != 0x10) return "${value.size} B ${toHex(value).take(24)}…"
-        val op = PipeOp.of(inner[1].toInt() and 0xff)?.name ?: "op 0x%02x".format(inner[1].toInt() and 0xff)
-        val body = inner.copyOfRange(12, inner.size)
-        val shown = if (body.size <= 8) toHex(body) else "${body.size} B"
-        return "$op s${u16(inner, 2)} ctr ${counterOf(value)} seq ${u32(inner, 4)} flags ${inner[10]} body $shown"
     }
 }

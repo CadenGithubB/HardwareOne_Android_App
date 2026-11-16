@@ -371,23 +371,27 @@ internal fun Spinner() {
     )
 }
 
+/** [viaPipe]: the console is attached over the relay pipe's link, said on the connecting/ready labels. */
 internal fun statusLabel(
     state: ConnectionState,
     authenticated: Boolean,
     user: String? = null,
+    viaPipe: Boolean = false,
 ): String = when (state) {
     is ConnectionState.Disconnected -> "● disconnected"
     is ConnectionState.Scanning -> "◌ scanning"
-    is ConnectionState.Connecting -> "◌ connecting"
-    is ConnectionState.DiscoveringServices -> "◌ discovering"
-    is ConnectionState.NegotiatingMtu -> "◌ mtu"
-    is ConnectionState.EnablingNotifications -> "◌ subscribing"
-    is ConnectionState.Securing -> "◌ securing"
+    is ConnectionState.Connecting -> "◌ connecting${viaLabel(viaPipe)}"
+    is ConnectionState.DiscoveringServices -> "◌ discovering${viaLabel(viaPipe)}"
+    is ConnectionState.NegotiatingMtu -> "◌ mtu${viaLabel(viaPipe)}"
+    is ConnectionState.EnablingNotifications -> "◌ subscribing${viaLabel(viaPipe)}"
+    is ConnectionState.Securing -> "◌ securing${viaLabel(viaPipe)}"
     is ConnectionState.Ready ->
-        if (authenticated) "● online${if (!user.isNullOrBlank()) " as $user" else ""}"
-        else "● connected — login required"
+        if (authenticated) "● online${viaLabel(viaPipe)}${if (!user.isNullOrBlank()) " as $user" else ""}"
+        else "● connected${viaLabel(viaPipe)} — login required"
     is ConnectionState.Failed -> "● ${state.reason}"
 }
+
+private fun viaLabel(viaPipe: Boolean): String = if (viaPipe) " via phone link" else ""
 
 /** A small battery glyph filled to [percent], colour-coded, with a charging bolt overlay. */
 @Composable

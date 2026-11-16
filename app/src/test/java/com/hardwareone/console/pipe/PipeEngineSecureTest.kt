@@ -94,6 +94,8 @@ class PipeEngineSecureTest {
             p4InnerNonce = hex("0102030405060708"),
         )
         assertEquals(247, r.mtu)
+        // The golden's phone relays and wants the console: HELLO_ACK flags 3.
+        r.gate.console = true
         r.autoHandshake = false
         assertTrue(r.begin())
         r.subscribe()
@@ -113,8 +115,8 @@ class PipeEngineSecureTest {
         r.write(confirmAck)
         r.awaitStage("secure")
 
-        // The P4's first DATA: counter 1, inner HELLO seq 0 offering P = 247 − 3 − 25 = 219.
-        val innerHello = r.p4.inner.frames(Op.HELLO, 0, helloBody(219, hex("0102030405060708"))).single()
+        // The P4's first DATA: counter 1, inner HELLO seq 0 offering P = 247 − 3 − 25 = 219, CONSOLE_OFFERED.
+        val innerHello = r.p4.inner.frames(Op.HELLO, 0, helloBody(219, hex("0102030405060708"), reserved = 1)).single()
         assertEquals(PipeFixture.string("p4_to_phone_plaintext_hello_hex"), toHex(innerHello))
         val p4Data = r.p4.seal(innerHello)
         assertEquals(PipeFixture.string("p4_to_phone_data_hex"), toHex(p4Data))
@@ -347,7 +349,10 @@ class PipeEngineSecureTest {
         r.ready()
         r.awaitQuiet()
         val stale = r.engine.currentStats.staleCallbacks
-        val index = nextSubmission(r)
+        // The completion is delivered once the end is reported. A binder-thread completion 1 ms
+        // after the call can, under load, be queued before the session reaches IDLE, which drops
+        // the queue uncounted, so the stale count below would race.
+        val index = nextSubmission(r, completion = null)
         r.link.duringNotify = { if (it.index == index) r.suspendFor(PipeEngine.NOTIFY_COMPLETION_MS + 100) }
         r.send(Op.PING, 0, le32(9))
         val end = assertEndedOnce(r, PipeEnd(r.token, PipeEndKind.TRANSPORT, PipeError.DEADLINE, unsettled = true, authenticated = true, ready = true))
@@ -355,6 +360,7 @@ class PipeEngineSecureTest {
         assertEquals(PipeSubmit.OK, pong.result)
         assertTrue("ended ${ms(pong.atNanos, end.atNanos)} ms after the call in real time", ms(pong.atNanos, end.atNanos) < 1_000.0)
         assertEquals("nothing after the PONG", index + 1, r.link.sent.size)
+        r.link.complete(pong, 0)
         Poll.until("its completion counted stale") { r.engine.currentStats.staleCallbacks == stale + 1 }
 
         Thread.sleep(maxOf(0L, 2_300 - ms(pong.atNanos, System.nanoTime()).toLong()))
@@ -767,8 +773,9 @@ class PipeEngineSecureTest {
         assertEndedOnce(r, PipeEnd(r.token, PipeEndKind.CANCELLED, PipeError.CANCELLED, unsettled = false, authenticated = true, ready = true))
         assertEquals(mark + 1, r.link.sent.size)
         val reset = r.sync().single { it.sent.index == mark }
-        assertEquals(toHex(rawFrame(Op.RESET, 0, 2, F_BOTH, le16(14))), toHex(reset.bytes))
-        assertEquals(3L, reset.counter)
+        // Sequence 3: HELLO_ACK, OPEN_OK, and v2's CREDIT 4096 right after it (erratum 5).
+        assertEquals(toHex(rawFrame(Op.RESET, 0, 3, F_BOTH, le16(14))), toHex(reset.bytes))
+        assertEquals(4L, reset.counter)
         assertTrue(socket.closed)
         assertTrue(r.link.disconnects.single() > reset.sent.returnedNanos)
     }
@@ -967,7 +974,8 @@ class PipeEngineSecureTest {
         val ack = r.sync().single()
         val phoneNonce = ack.body.copyOfRange(8, 16)
         assertTrue(phoneNonce.any { it != 0.toByte() })
-        assertEquals(toHex(rawFrame(Op.HELLO_ACK, 0, 0, F_BOTH, P4_NONCE + phoneNonce + hex("0200 2400"))), toHex(ack.bytes))
+        // Three streams; flags RELAY_ON (relay on, a destination, the VPN up; the console not wanted).
+        assertEquals(toHex(rawFrame(Op.HELLO_ACK, 0, 0, F_BOTH, P4_NONCE + phoneNonce + hex("0301 2400"))), toHex(ack.bytes))
 
         // A 25-byte OPEN body (relay.example.com) needs two fragments of at most 24 bytes.
         val name = ascii("relay.example.com")
@@ -1060,7 +1068,7 @@ class PipeEngineSecureTest {
         r.subscribe()
         r.awaitStage("secure")
         r.awaitQuiet()
-        r.send(Op.HELLO, 0, helloBody(r.p4.inner.value, maxStreams = 3))
+        r.send(Op.HELLO, 0, helloBody(r.p4.inner.value, maxStreams = 2))
         assertEndedOnce(r, PipeEnd(r.token, PipeEndKind.PROTOCOL, PipeError.BAD_PROTOCOL, unsettled = false, authenticated = true, ready = false))
         assertEquals(2, r.link.sent.size)
     }

@@ -18,7 +18,9 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -33,32 +35,31 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Foreground service (connectedDevice) that keeps the phone's half of the BLE relay pipe alive
- * while the screen is locked. It owns one [PipeRuntime]; the UI talks to it through [PhonePipe].
+ * Foreground service (connectedDevice) that keeps the phone's half of the phone link (the BLE relay
+ * pipe) alive while the screen is locked. It owns one [PipeRuntime]; the UI talks to it through
+ * [PhonePipe]. The link needs only the stored secret; relay forwarding is optional.
  *
  * Recovery (FW-1): started from the UI, from [PipeBootReceiver] after a reboot or an app update,
  * or by a sticky restart after process death, in every automatic case only while the user left the
- * pipe enabled. A transient problem (no Nearby devices permission, Bluetooth off, no VPN) pauses
- * the pipe without disabling it. If Android refuses a background start, the pipe stays enabled and
- * a "tap to resume" notification is posted; only Stop and Forget disable it.
+ * link enabled and "Keep the link in the background" on. With it off the link runs while the app is
+ * visible and stops [PipeRuntime.BACKGROUND_GRACE_MS] after the app was last seen, unless a relay
+ * stream is live or something holds it through [PhonePipe.holdForeground] (a hook for a later OTA
+ * integration; nothing takes it yet, so an update over the phone link needs the app kept open); it
+ * stays enabled, so opening the app starts it again. A transient problem (no Nearby devices permission, Bluetooth off, no
+ * VPN) pauses the link without disabling it. If Android refuses a background start, the link stays
+ * enabled and a "tap to resume" notification is posted; only Stop and Forget disable it.
  */
 class PhonePipeService : Service() {
     private var runtime: PipeRuntime? = null
     private var lastNotificationText: String? = null
+    private val main = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        val manager = getSystemService(NotificationManager::class.java)
-        if (manager.getNotificationChannel(CHANNEL) == null) {
-            manager.createNotificationChannel(
-                NotificationChannel(CHANNEL, "BLE relay pipe", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Shows while the phone carries HardwareOne's encrypted relay traffic over Bluetooth."
-                    setShowBadge(false)
-                },
-            )
-        }
+        // Created or, for an existing channel, renamed (Android keeps the user's importance).
+        createChannel(getSystemService(NotificationManager::class.java))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -66,32 +67,37 @@ class PhonePipeService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 store.enabled = false
+                PhonePipe.clearVersionLatch()
                 return shutDown(clearConfigured = false)
             }
             ACTION_FORGET -> {
                 store.enabled = false
+                PhonePipe.clearVersionLatch()
                 runtime?.forget()
                 // Off the main thread, serialised with every other pipe store write.
                 PhonePipe.storeWrite { store.clear() }
                 return shutDown(clearConfigured = true)
             }
-            ACTION_RELOAD -> {
+            ACTION_RELOAD, ACTION_RETRY -> {
                 val r = runtime ?: run {
                     // Not running (the UI's view was stale): nothing to reload, do not linger.
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                r.reload()
+                if (intent?.action == ACTION_RETRY) r.retry() else r.reload()
                 return START_STICKY
             }
         }
         // ACTION_START, ACTION_BOOT, or a sticky restart after process death (intent == null). Only
         // the sticky restart was not started with startForegroundService(), so only it may stop
-        // without entering the foreground first.
-        if (intent == null && !store.enabled) {
+        // without entering the foreground first. With the background setting off nothing restarts
+        // the link behind the app's back: opening the app starts it.
+        if (intent == null && (!store.enabled || !store.linkBackground)) {
             stopSelf()
             return START_NOT_STICKY
         }
+        // A user Start (the page, or the resume notification) clears the version-mismatch streak.
+        if (intent?.action == ACTION_START) PhonePipe.clearVersionLatch()
         // startForegroundService() obliges startForeground() before any stopSelf(), or Android kills
         // the app. connectedDevice is satisfied by CHANGE_NETWORK_STATE even without Bluetooth
         // permissions, so enter the foreground first; missing permissions only pause the pipe.
@@ -104,15 +110,20 @@ class PhonePipeService : Service() {
         }
         cancelResumeNotification(this)
         // Disabled since the boot receiver looked, or nothing to serve (e.g. a stale resume tap
-        // after Forget): stop rather than run, and never re-enable an unconfigured pipe.
-        if ((intent?.action == ACTION_BOOT && !store.enabled) || !(store.hasSecret() && store.config() != null)) {
+        // after Forget): stop rather than run, and never re-enable a link without a secret. The
+        // link needs only the secret; a destination matters for relay forwarding alone.
+        if ((intent?.action == ACTION_BOOT && !store.enabled) || !store.hasSecret()) {
             store.enabled = false
             return shutDown(clearConfigured = false)
         }
         store.enabled = true
         if (runtime == null) {
             PhonePipe.update { it.copy(running = true, error = null) }
-            runtime = PipeRuntime(this, store) { refreshNotification() }.also { it.start() }
+            runtime = PipeRuntime(this, store, onStateChanged = { refreshNotification() }, onBackgroundIdle = {
+                // Re-checked on the main thread, where the app's visibility changes. The app
+                // lifecycle stops the link: its session ends with RESET 18 (PAUSED).
+                main.post { if (runtime?.backgroundIdle() == true) shutDown(clearConfigured = false, paused = true) }
+            }).also { it.start() }
         }
         return START_STICKY
     }
@@ -126,56 +137,54 @@ class PhonePipeService : Service() {
         stopRuntime()
         if (stoppedByAndroid) {
             PhonePipe.update { s ->
-                PhonePipe.UiState(
-                    configured = s.configured,
-                    batteryUnrestricted = s.batteryUnrestricted,
-                    backgroundRestricted = s.backgroundRestricted,
+                PhonePipe.stoppedState(
+                    s, clearConfigured = false,
                     error = if (s.backgroundRestricted == true) {
-                        "Battery is set to Restricted, so Android stopped the pipe. Set battery to Unrestricted, then open the app."
+                        "Battery is set to Restricted, so Android stopped the phone link. Set battery to Unrestricted, then open the app."
                     } else {
-                        "Android stopped the pipe in the background. Tap its notification or open the app to resume."
+                        "Android stopped the phone link in the background. Tap its notification or open the app to resume."
                     },
                 )
             }
             postResumeNotification(this)
         }
+        main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
-    private fun shutDown(clearConfigured: Boolean): Int {
+    /**
+     * Stops the service and its runtime: Stop and Forget (which cleared `enabled` first), a start
+     * with nothing to serve, or the background grace (which leaves the link enabled; [paused]: its
+     * session ends with RESET 18 rather than 14).
+     */
+    private fun shutDown(clearConfigured: Boolean, paused: Boolean = false): Int {
         cancelResumeNotification(this)
-        stopRuntime()
-        PhonePipe.update { s ->
-            PhonePipe.UiState(
-                configured = if (clearConfigured) null else s.configured,
-                batteryUnrestricted = s.batteryUnrestricted,
-                backgroundRestricted = s.backgroundRestricted,
-            )
-        }
+        stopRuntime(paused)
+        PhonePipe.update { s -> PhonePipe.stoppedState(s, clearConfigured) }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
         return START_NOT_STICKY
     }
 
-    private fun stopRuntime() {
-        runtime?.stop()
+    private fun stopRuntime(paused: Boolean = false) {
+        runtime?.stop(paused)
         runtime = null
     }
 
     private fun enterForeground(): Boolean = try {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(PhonePipe.summary(PhonePipe.state.value)), type)
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(PhonePipe.status(PhonePipe.state.value)), type)
         true
     } catch (e: Exception) {
         // ForegroundServiceStartNotAllowedException (API 31+) or a policy SecurityException.
         Log.w(TAG, "startForeground refused: ${e.javaClass.simpleName}")
-        PhonePipe.update { it.copy(running = false, error = "Android did not let the pipe restart in the background. Tap its notification or open the app to resume.") }
+        PhonePipe.update { it.copy(running = false, error = "Android did not let the phone link restart in the background. Tap its notification or open the app to resume.") }
         false
     }
 
 
     private fun refreshNotification() {
-        val text = PhonePipe.summary(PhonePipe.state.value)
+        val text = PhonePipe.status(PhonePipe.state.value)
         if (text == lastNotificationText) return
         lastNotificationText = text
         runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text)) }
@@ -196,7 +205,7 @@ class PhonePipeService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_pipe)
-            .setContentTitle("BLE relay pipe")
+            .setContentTitle("Phone link")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -216,8 +225,10 @@ class PhonePipeService : Service() {
          */
         const val ACTION_BOOT = "com.hardwareone.console.pipe.BOOT"
         const val ACTION_STOP = "com.hardwareone.console.pipe.STOP"
-        /** The stored secret or destination changed; carries no data (secrets never travel in intents). */
+        /** The stored secret, destination or relay switch changed; carries no data (secrets never travel in intents). */
         const val ACTION_RELOAD = "com.hardwareone.console.pipe.RELOAD"
+        /** Retry after the version-mismatch latch (already cleared by [PhonePipe.retry]): advertise again. */
+        const val ACTION_RETRY = "com.hardwareone.console.pipe.RETRY"
         const val ACTION_FORGET = "com.hardwareone.console.pipe.FORGET"
         private const val ACTION_OPEN_PAGE = "com.hardwareone.console.pipe.OPEN_PAGE"
         private const val CHANNEL = "ble_pipe"
@@ -228,13 +239,20 @@ class PhonePipeService : Service() {
          * The visible fallback after a refused background start (FW-1): a notification tap may
          * start a foreground service. Posted from the service or from [PipeBootReceiver].
          */
+        private fun createChannel(manager: NotificationManager) {
+            runCatching {
+                manager.createNotificationChannel(
+                    NotificationChannel(CHANNEL, "Phone link", NotificationManager.IMPORTANCE_LOW).apply {
+                        description = "Shows while the phone link to HardwareOne runs over Bluetooth."
+                        setShowBadge(false)
+                    },
+                )
+            }
+        }
+
         fun postResumeNotification(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
-            if (manager.getNotificationChannel(CHANNEL) == null) {
-                runCatching {
-                    manager.createNotificationChannel(NotificationChannel(CHANNEL, "BLE relay pipe", NotificationManager.IMPORTANCE_LOW))
-                }
-            }
+            if (manager.getNotificationChannel(CHANNEL) == null) createChannel(manager)
             val resume = PendingIntent.getForegroundService(
                 context, 13,
                 Intent(context, PhonePipeService::class.java).setAction(ACTION_START),
@@ -242,7 +260,7 @@ class PhonePipeService : Service() {
             )
             val n = NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_pipe)
-                .setContentTitle("BLE relay pipe paused")
+                .setContentTitle("Phone link paused")
                 .setContentText("Android stopped it in the background. Tap to resume.")
                 .setContentIntent(resume)
                 .setAutoCancel(true)
@@ -258,14 +276,16 @@ class PhonePipeService : Service() {
 }
 
 /**
- * After a reboot (once the user has unlocked: BOOT_COMPLETED) or an app update, restarts a pipe the
- * user left enabled. connectedDevice may start from BOOT_COMPLETED on Android 15+, and both
- * broadcasts carry a temporary foreground-service start allowance.
+ * After a reboot (once the user has unlocked: BOOT_COMPLETED) or an app update, restarts a link the
+ * user left enabled with "Keep the link in the background" on. connectedDevice may start from
+ * BOOT_COMPLETED on Android 15+, and both broadcasts carry a temporary foreground-service start
+ * allowance.
  */
 class PipeBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
-        if (!PipeStore(context).enabled) return
+        val store = PipeStore(context)
+        if (!store.enabled || !store.linkBackground) return
         runCatching {
             ContextCompat.startForegroundService(context, Intent(context, PhonePipeService::class.java).setAction(PhonePipeService.ACTION_BOOT))
         }.onFailure {
@@ -276,16 +296,25 @@ class PipeBootReceiver : BroadcastReceiver() {
 }
 
 /**
- * Everything the running pipe needs on Android: the GATT server and advertiser, the engine and its
- * VPN-bound connector, the PSK, the cooldown, and the adapter receiver. Broadcast, VPN, engine-end
- * and stage callbacks hop onto one runtime thread; GATT callbacks call the engine directly (it only
- * queues). Holds a partial wake lock from admission until READY and while streams are live.
+ * Everything the running link needs on Android: the GATT server and advertiser, the engine and its
+ * dispatching connector (relay streams to the VPN-bound connector, the console to its in-memory
+ * endpoint), the PSK, the relay switch, the phone's flags (RELAY_ON, CONSOLE_WANTED), the cooldown
+ * and the version-mismatch latch, and the adapter receiver. Broadcast, VPN, engine-end and stage
+ * callbacks hop onto one runtime thread; GATT callbacks call the engine directly (it only queues).
+ * Holds a partial wake lock from admission until READY and while relay streams are live; the
+ * console stream never holds it (the engine takes its short kick lock for console traffic).
  */
 @SuppressLint("MissingPermission")
 class PipeRuntime(
     private val context: Context,
     private val store: PipeStore,
     private val onStateChanged: () -> Unit,
+    /**
+     * "Keep the link in the background" is off and the app has been hidden for the grace with no
+     * relay stream or console hold: the owner re-checks [backgroundIdle] and stops the service.
+     * Called on the runtime thread, possibly more than once.
+     */
+    private val onBackgroundIdle: () -> Unit = {},
 ) : PipeGattHost {
     private val cm = context.getSystemService(ConnectivityManager::class.java)
     private val power = context.getSystemService(PowerManager::class.java)
@@ -296,9 +325,13 @@ class PipeRuntime(
     }
     private val vpn = VpnNetworkTracker(cm) { post { onVpnChanged() } }
     @Volatile private var config: PipeConfig? = null
+    /** The Relay forwarding switch as the gate applies it; changed only on the runtime thread. */
+    @Volatile private var relayEnabled = false
     private val pskLock = Any()
     private var psk: ByteArray? = null // pskLock
     private var secretVersion = -1L
+    /** Bluetooth's OFF → ON cycle as seen here (runtime thread only, like [onAdapterState]). */
+    private val adapterCycle = AdapterCycle()
     private var configVersion = -1L
     /** Bumped per loaded key; a session ends against the key it was admitted with (cooldown, L2). */
     private var keyEpoch = 0L // pskLock
@@ -322,15 +355,30 @@ class PipeRuntime(
     private val droppedAtLastEnd = java.util.concurrent.atomic.AtomicLong(0)
     private var tickTask: ScheduledFuture<*>? = null
     @Volatile private var stopped = false
+    private val startedAt = SystemClock.elapsedRealtime()
+
+    /** The network relay needs is usable (the VPN is up and the Network permission held); refreshed on VPN changes and every tick. */
+    @Volatile private var networkUsable = false
+    /** The stored secret is a valid device code, so the phone may want the console (firmware-009 §6.2 #7). */
+    @Volatile private var secretIsCode = false
+    /** The console handle this runtime's engine published last (engine lock). */
+    private var publishedConsole: ConsoleStreamHandle? = null
 
     private val gate = object : PipeGate {
+        // Relay off or no destination: OPEN_ERR 16 before the slot check and the allowlist; the link stays up.
+        override fun relayAvailable(): Boolean = relayEnabled && config != null
         override fun allowed(target: PipeTarget): Boolean = config?.target == target
         // GrapheneOS can withdraw the Network permission at runtime; then the network is "down".
         override fun vpnAvailable(): Boolean = vpn.current() != null && PhonePipe.hasNetworkPermission(context)
         override fun routes(address: java.net.InetAddress): Boolean = vpn.routes(address)
+        // The flags are read at every send opportunity, under the engine lock: cached values only.
+        override fun relayOn(): Boolean = relayEnabled && config != null && networkUsable
+        override fun consoleWanted(): Boolean = secretIsCode && PhonePipe.consoleWantedByApp
     }
+    /** How the app's CONSOLE_WANTED reaches this runtime's engine ([PhonePipe.setConsoleWanted]). */
+    private val flagsChanged: () -> Unit = { if (!stopped) engine.flagsChanged() }
     private val engine: PipeEngine = PipeEngine(
-        VpnPipeConnector(vpn), gate,
+        DispatchingConnector(VpnPipeConnector(vpn)), gate,
         // Stats change per frame; the UI only needs a few refreshes a second.
         onStats = { publishSoon() },
         onEnd = { end -> post { onSessionEnd(end) } },
@@ -339,11 +387,18 @@ class PipeRuntime(
             val dropped = gatt.droppedCallbacks
             log.append(PipeLog.sessionLine(record, dropped - droppedAtLastEnd.getAndSet(dropped)))
         },
-        onStage = { _, st -> post { onStage(st) } },
+        // The console link first, on the reporting thread: post() is dropped once stopped, and the
+        // engine's teardown (which releases the link) runs right after this returns.
+        onStage = { token, st ->
+            consoleStage(token, st)
+            post { onStage(st) }
+        },
         onWake = { wake() },
         // Called under the engine lock: hand the record to the runtime thread at once.
         onStreamRecord = { record -> log.append(PipeLog.streamLine(record)) },
         clock = { SystemClock.elapsedRealtime() },
+        // Under the engine lock: publish or clear only. A stopped runtime publishes nothing new.
+        onConsole = { handle -> consolePublished(handle) },
     )
     private val gatt: PipeGattServer = PipeGattServer(context, engine, this)
 
@@ -356,9 +411,10 @@ class PipeRuntime(
 
     // ---- PipeGattHost --------------------------------------------------------------------
 
-    override fun ready(): Boolean = config != null && synchronized(pskLock) { psk != null }
+    // The link needs only the PSK; the version-mismatch latch stops admitting until Retry.
+    override fun ready(): Boolean = !PhonePipe.versionLatched() && synchronized(pskLock) { psk != null }
 
-    override fun psk(): ByteArray? = if (config == null) null else synchronized(pskLock) {
+    override fun psk(): ByteArray? = synchronized(pskLock) {
         admittedEpoch = keyEpoch
         psk?.copyOf()
     }
@@ -376,6 +432,8 @@ class PipeRuntime(
 
     override fun onChange() = publishSoon()
 
+    override fun consoleGone(token: Long?) = PhonePipe.clearConsoleLink(token)
+
     // ---- lifecycle -----------------------------------------------------------------------
 
     fun start() {
@@ -388,24 +446,41 @@ class PipeRuntime(
         }
         post {
             vpnNetwork = vpn.current()
+            refreshNetwork()
             // PBKDF2 runs here, before advertising and never in a Bluetooth callback (R11).
             loadSecret()
             loadConfig()
+            relayEnabled = store.relayEnabled
             paused = PhonePipe.missingBlePrerequisite(context)
             if (paused == null && bluetoothOn()) gatt.open()
             publish()
         }
+        PhonePipe.registerFlagsListener(flagsChanged)
         tickTask = runCatching { executor.scheduleWithFixedDelay({ tick() }, 1, 1, TimeUnit.SECONDS) }.getOrNull()
     }
 
-    fun stop() {
+    /**
+     * Stops the link. [paused]: the app lifecycle stops it ("Keep the link in the background" off
+     * and its grace expired), so the session ends with RESET 18 (PAUSED) instead of 14 (CANCELLED).
+     */
+    fun stop(paused: Boolean = false) {
+        val why = if (paused) PipeError.PAUSED else PipeError.CANCELLED
+        // The session ends first, while it is quiet, so its RESET is prepared. Clearing the console
+        // link runs the app's Main.immediate collectors inline, and their CONSOLE_WANTED fall would
+        // otherwise queue a LINK_STATE whose submission keeps the RESET from going out. The cancel
+        // clears this session's link itself ("ending"), before its teardown releases the link.
+        PhonePipe.unregisterFlagsListener(flagsChanged)
+        engine.cancel(why)
+        // A backstop for any older link, synchronously, before the server close.
+        PhonePipe.clearConsoleLink(null)
         stopped = true
         tickTask?.cancel(false)
         runCatching { context.unregisterReceiver(adapterReceiver) }
         vpn.stop()
-        // Best-effort RESET 14 through the still-open server, then close it; dispose, not close: a
-        // task still queued on the runtime thread must not reopen anything.
-        engine.shutdown()
+        // The RESET 14 (or 18) goes out best-effort through the still-open server; wait for the
+        // teardown, then close it; dispose, not close: a task still queued on the runtime thread
+        // must not reopen anything. The console stream's handle was cleared as its session ended.
+        engine.shutdown(why)
         gatt.dispose()
         wipePsk()
         runCatching { executor.execute { releaseWakeLock() } }
@@ -414,7 +489,7 @@ class PipeRuntime(
         runCatching { if (kickLock.isHeld) kickLock.release() }
     }
 
-    /** The UI stored a new secret or destination. */
+    /** The UI stored a new secret, destination or relay switch. */
     fun reload() = post {
         val sv = store.secretVersion
         val cv = store.configVersion
@@ -438,13 +513,44 @@ class PipeRuntime(
                 config = next // the same destination again: nothing to end
             }
         }
+        val relay = store.relayEnabled
+        if (relay != relayEnabled) {
+            // Off: the gate flip and the end of every relay stream are one engine step; the
+            // session and the console stay up. On: the gate simply admits again.
+            if (relay) relayEnabled = true else engine.relayOff { relayEnabled = false }
+        }
+        // RELAY_ON may have changed (switch, destination): it goes out as LINK_STATE.
+        engine.flagsChanged()
         gatt.refreshAdvertising()
         publish()
     }
 
+    /** Retry after the version-mismatch latch (cleared by the caller): advertise again at once. */
+    fun retry() = post {
+        PhonePipe.clearVersionLatch()
+        synchronized(cooldown) { cooldown.clear() }
+        gatt.refreshAdvertising()
+        publish()
+    }
+
+    /**
+     * "Keep the link in the background" is off, the app has been hidden for
+     * [BACKGROUND_GRACE_MS], and nothing needs the link: no relay stream is live and the console
+     * holds no [PhonePipe.holdForeground]. Any thread.
+     */
+    fun backgroundIdle(): Boolean {
+        if (stopped || store.linkBackground || PhonePipe.foregroundHeld) return false
+        // Every start gets the full grace, also one from the resume notification while hidden.
+        val hidden = minOf(PhonePipe.hiddenForMs(now()), now() - startedAt)
+        return hidden >= BACKGROUND_GRACE_MS && engine.currentStats.liveStreams == 0
+    }
+
     /** Forget: end the session and delete this phone's secret and destination. */
     fun forget() {
+        // The session ends first, while it is quiet (see [stop]): no flag change can then queue a
+        // LINK_STATE ahead of its RESET 14.
         engine.cancel()
+        PhonePipe.clearConsoleLink(null)
         store.clear()
         config = null
         wipePsk()
@@ -453,6 +559,9 @@ class PipeRuntime(
     private fun loadSecret() {
         secretVersion = store.secretVersion
         val secret = runCatching { store.secret() }.getOrNull()
+        // The bytes the PSK comes from decide whether the phone may want the console: a device code's
+        // 16 canonical symbols (B's PipeSecret.isCanonicalCode, as PipeStore records secret_is_code).
+        secretIsCode = secret?.let { PipeSecret.isCanonicalCode(it) } == true
         val derived = secret?.let { s -> runCatching { PipeSecret.derivePsk(s) }.getOrNull().also { s.fill(0) } }
         secretUnreadable = derived == null && store.hasSecret()
         synchronized(pskLock) {
@@ -473,6 +582,8 @@ class PipeRuntime(
         config = store.config()
     }
 
+    private fun hasPsk(): Boolean = synchronized(pskLock) { psk != null }
+
     private fun wipePsk() = synchronized(pskLock) {
         psk?.fill(0)
         psk = null
@@ -481,25 +592,58 @@ class PipeRuntime(
     private fun onSessionEnd(end: PipeEnd) {
         // The cooldown is charged before the slot is freed, so advertising never resumes in between;
         // a failure against a key that has since been replaced charges nothing (the user fixed it).
+        // A version mismatch never charges it (X2 v2 `p4_hello_v1`: no authentication cooldown); it
+        // counts toward the latch, recorded first for the same reason: a latched end never
+        // advertises again.
         val currentKey = synchronized(pskLock) { admittedEpoch == keyEpoch }
         if (end.kind == PipeEndKind.AUTH && currentKey) synchronized(cooldown) { cooldown.charge(now()) }
+        if (PhonePipe.noteSessionEnd(end)) Log.w(TAG, "version mismatch ${PipeVersionLatch.LIMIT} times in a row: not advertising until Retry")
         gatt.sessionEnded(end)
         publish()
     }
 
     private fun onStage(st: String) {
-        if (st == "ready") store.lastAuthenticatedAt = System.currentTimeMillis()
+        if (st == "ready") {
+            store.lastAuthenticatedAt = System.currentTimeMillis()
+            PhonePipe.noteReady()
+        }
         publish()
+    }
+
+    /**
+     * Publishes the admitted link for the app console on "ready" and clears it on every other
+     * stage. A pre-ready stage clears only earlier sessions: clearing its own token would refuse
+     * its own "ready". "idle" carries token 0 and clears whatever is left.
+     */
+    private fun consoleStage(token: Long, st: String) {
+        when (st) {
+            "ready" -> gatt.consoleLinkFor(token)?.let(PhonePipe::publishConsoleLink)
+            "handshake", "secure" -> PhonePipe.clearConsoleLink(token - 1)
+            else -> PhonePipe.clearConsoleLink(token.takeIf { it != 0L })
+        }
     }
 
     private fun bluetoothOn(): Boolean = bluetooth?.adapter?.isEnabled == true
 
     private fun onAdapterState(state: Int) {
         when (state) {
-            BluetoothAdapter.STATE_ON -> if (paused == null) gatt.open()
+            BluetoothAdapter.STATE_ON -> if (paused == null) {
+                // Only an instance that outlived a stack restart whose OFF never reached us is stale
+                // (open() would keep it and never advertise): drop that one first. After a seen OFF,
+                // the tick may already have opened a fresh one: keep it ([AdapterCycle]).
+                if (adapterCycle.onNeedsReset()) {
+                    PhonePipe.clearConsoleLink(null)
+                    gatt.close()
+                }
+                gatt.open()
+            }
             // BLE_ON is reported as OFF: the first OFF (or TURNING_OFF) is final; callbacks may
             // never arrive after the stack cleans up, so the session ends here.
-            BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> gatt.close()
+            BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                adapterCycle.off()
+                PhonePipe.clearConsoleLink(null)
+                gatt.close()
+            }
         }
         publish()
     }
@@ -508,14 +652,39 @@ class PipeRuntime(
         val current = vpn.current()
         if (vpnNetwork != null && current != vpnNetwork) {
             // Lost, or replaced by a different network: sockets bound to the old one are invalid.
-            // The authenticated pipe stays READY; new OPENs get OPEN_ERR 5 until a route returns (F5).
+            // The authenticated pipe (and its console) stays READY; new OPENs get OPEN_ERR 5 until a
+            // route returns (F5).
             engine.vpnLost()
         } else if (current != null) {
             // Same network, possibly new routes: a stream whose address left the tunnel ends.
             engine.recheckRoutes { vpn.routes(it) }
         }
         vpnNetwork = current
+        refreshNetwork()
         publish()
+    }
+
+    /** Re-reads whether the network is usable for relay; a change of RELAY_ON goes out as LINK_STATE. */
+    private fun refreshNetwork() {
+        val usable = vpn.current() != null && PhonePipe.hasNetworkPermission(context)
+        if (usable == networkUsable) return
+        networkUsable = usable
+        engine.flagsChanged()
+    }
+
+    /**
+     * The engine's console handle, under its lock: publish it (unless this runtime has stopped) or
+     * clear the one it published, never a newer runtime's.
+     */
+    private fun consolePublished(handle: ConsoleStreamHandle?) {
+        if (handle != null) {
+            if (stopped) return
+            publishedConsole = handle
+            PhonePipe.publishConsoleStream(handle)
+        } else {
+            publishedConsole?.let(PhonePipe::clearConsoleStream)
+            publishedConsole = null
+        }
     }
 
     private fun tick() {
@@ -523,11 +692,19 @@ class PipeRuntime(
         val missing = PhonePipe.missingBlePrerequisite(context)
         if (missing != paused) {
             paused = missing
-            if (missing != null) gatt.close() else if (bluetoothOn()) gatt.open()
+            if (missing != null) {
+                PhonePipe.clearConsoleLink(null)
+                gatt.close()
+            } else if (bluetoothOn()) {
+                gatt.open()
+            }
         }
         if (missing == null) gatt.tick(bluetoothOn())
+        // The Network permission can be withdrawn at runtime (GrapheneOS): RELAY_ON follows within a second.
+        refreshNetwork()
         PhonePipe.refreshBattery(context)
         publish()
+        if (backgroundIdle()) onBackgroundIdle()
     }
 
     private fun publish() {
@@ -543,9 +720,13 @@ class PipeRuntime(
                 serverOpen = gatt.isOpen,
                 advertising = gatt.isAdvertising,
                 advertiseError = gatt.advertiseError ?: gatt.openError,
-                configured = PhonePipe.Configured(c?.target?.display(), !secretUnreadable && (ready() || store.hasSecret()), store.lastAuthenticatedAt)
+                configured = PhonePipe.Configured(c?.target?.display(), !secretUnreadable && (hasPsk() || store.hasSecret()), store.lastAuthenticatedAt)
                     .takeIf { v -> v.target != null || v.hasSecret },
                 secretUnreadable = secretUnreadable,
+                // The stored values, so a switch never flickers back while its reload is queued.
+                relayEnabled = store.relayEnabled,
+                linkBackground = store.linkBackground,
+                versionMismatch = PhonePipe.versionLatched(),
                 droppedCallbacks = gatt.droppedCallbacks,
                 paused = paused,
                 vpnAvailable = vpn.current() != null,
@@ -636,13 +817,19 @@ class PipeRuntime(
         post(PUBLISH_COALESCE_MS) { publishQueued.set(false); publish() }
     }
 
-    private companion object {
+    companion object {
+        private const val TAG = "PipeRuntime"
+        /**
+         * With "Keep the link in the background" off: how long after the app's last activity stopped
+         * the link keeps running (returning within it is instant).
+         */
+        const val BACKGROUND_GRACE_MS = 5 * 60 * 1000L
         /** Safety net only; streams are bounded by the device's own 300 s chat limit. */
-        const val STREAM_WAKE_MS = 10 * 60 * 1000L
+        private const val STREAM_WAKE_MS = 10 * 60 * 1000L
         /** Covers the 4.5 s handshake and the 3 s inner HELLO with margin. */
-        const val HANDSHAKE_WAKE_MS = 15_000L
+        private const val HANDSHAKE_WAKE_MS = 15_000L
         /** Bridges the gap until the stage- or stream-driven lock above takes over. */
-        const val KICK_WAKE_MS = 5_000L
-        const val PUBLISH_COALESCE_MS = 250L
+        private const val KICK_WAKE_MS = 5_000L
+        private const val PUBLISH_COALESCE_MS = 250L
     }
 }

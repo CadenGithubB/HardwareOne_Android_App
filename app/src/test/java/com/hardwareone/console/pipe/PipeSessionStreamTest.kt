@@ -12,8 +12,8 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 /**
- * Stream lifecycle and flow control of the phone's half of pipe v1, driven the way the P4 drives
- * it. Expected values come from the firmware core (`BLE_PhonePipeCore.h`, the P4 side), the
+ * Stream lifecycle and flow control of the phone's half of the pipe (inner protocol v2), driven
+ * the way the P4 drives it. Expected values come from the firmware core (`BLE_PhonePipeCore.h`, the P4 side), the
  * handoff's v1 protocol snapshot and the agreed stage-4 decisions (DECISIONS.md: Q12 stream IDs,
  * A-1 connect bound, R8 sizing), not from [PipeSession]. Every frame the phone emits is checked
  * for version, reserved byte, length field, sequence and frame size as it is drained.
@@ -69,7 +69,11 @@ class PipeSessionStreamTest {
         }
     }
 
-    /** Handoff: two live streams; firmware never opens a third, so the phone refuses it as BUSY. */
+    /**
+     * Handoff: two live relay streams; firmware never opens a third, so the phone refuses it as
+     * BUSY. v2 (erratum 6): admit is asked first, so relay off (16) wins over BUSY, but a third
+     * relay never reaches CONNECTING or a connect.
+     */
     @Test
     fun thirdOpenWhileTwoStreamsAreLiveIsBusyWithoutAdmission() {
         val h = Device()
@@ -78,7 +82,7 @@ class PipeSessionStreamTest {
         assertEquals(Rx.ACCEPTED, h.open(2, T0 + 2))
         // Both CONNECTING.
         assertEquals(Rx.ACCEPTED, h.open(3, T0 + 3))
-        assertEquals("admit is not consulted for a refused third stream", 2, h.admitted.size)
+        assertEquals("admit is asked (relay off would be 16), then the slot check refuses", 3, h.admitted.size)
         assertEquals(listOf("OPEN_ERR#3=$E_BUSY"), h.texts())
         assertNull(h.session.find(3))
         assertFalse(h.session.connected(3, T0 + 3))
@@ -88,9 +92,9 @@ class PipeSessionStreamTest {
         // Both OPEN.
         assertTrue(h.session.connected(1, T0 + 4))
         assertTrue(h.session.connected(2, T0 + 4))
-        assertEquals(listOf("OPEN_OK#1=1024", "OPEN_OK#2=1024"), h.texts())
+        assertEquals(listOf("OPEN_OK#1=1024", "OPEN_OK#2=1024", "CREDIT#1=4096", "CREDIT#2=4096"), h.texts())
         assertEquals(Rx.ACCEPTED, h.open(4, T0 + 5))
-        assertEquals(2, h.admitted.size)
+        assertEquals(4, h.admitted.size)
         assertEquals(listOf("OPEN_ERR#4=$E_BUSY"), h.texts())
         assertEquals(2, h.session.liveStreams)
 
@@ -98,7 +102,7 @@ class PipeSessionStreamTest {
         assertEquals(Rx.ACCEPTED, h.control(OP_CLOSE, 1, u16(1), T0 + 6))
         assertEquals(listOf("CLOSE_ACK#1"), h.texts())
         assertEquals(Rx.ACCEPTED, h.open(5, T0 + 7))
-        assertEquals(3, h.admitted.size)
+        assertEquals(5, h.admitted.size)
         assertEquals(StreamState.CONNECTING, h.stream(5).state)
         assertEquals(2, h.session.liveStreams)
 
@@ -144,7 +148,7 @@ class PipeSessionStreamTest {
 
         // Other traffic, retired-ID traffic and stream ends leave it alone.
         assertTrue(h.session.connected(1, T0 + 5))
-        assertEquals(listOf("OPEN_OK#1=1024"), h.texts())
+        assertEquals(listOf("OPEN_OK#1=1024", "CREDIT#1=4096"), h.texts())
         h.pump(1, pattern(30, 1), T0 + 6)
         assertEquals(Rx.ACCEPTED, h.control(OP_CLOSE, 3, u16(1), T0 + 7))
         assertEquals(listOf("CLOSE_ACK#3"), h.texts())
@@ -152,7 +156,8 @@ class PipeSessionStreamTest {
         assertEquals(Rx.ACCEPTED, h.control(OP_PING, 0, u32(7), T0 + 9))
         assertEquals(listOf("PONG#0=7"), h.texts())
         assertEquals(4, h.session.opens)
-        assertEquals(listOf(TYPE_DNS, TYPE_V4, TYPE_V4), h.admitted.map { it.type })
+        // v2: admit is asked before the slot check (erratum 6), so the BUSY-refused fourth is in the list.
+        assertEquals(listOf(TYPE_DNS, TYPE_V4, TYPE_V4, TYPE_V4), h.admitted.map { it.type })
 
         // A session failure ends the streams but keeps the record of progress.
         assertFalse(h.session.fail(PipeError.CANCELLED))
@@ -490,7 +495,7 @@ class PipeSessionStreamTest {
         assertEquals(listOf("OPEN_ERR#1=$E_CONNECT_TIMEOUT"), h.texts())
         assertEquals(StreamState.CONNECTING, h.stream(2).state)
         assertTrue(h.session.connected(2, T0 + 3_999))
-        assertEquals(listOf("OPEN_OK#2=1024"), h.texts())
+        assertEquals(listOf("OPEN_OK#2=1024", "CREDIT#2=4096"), h.texts())
         assertTrue(h.session.tick(T0 + 4_000))
         assertTrue(h.session.tick(T0 + 9_000))
         assertEquals(StreamState.OPEN, h.stream(2).state)
@@ -509,11 +514,11 @@ class PipeSessionStreamTest {
         assertEquals(0L, h.stream(1).receiveLimit)
         assertTrue(h.session.connected(1, T0 + 2))
         val frame = h.step()!!
-        assertEquals("01110100010000000400030000040000", hex(frame))
+        assertEquals("02110100010000000400030000040000", hex(frame))
         assertEquals(1024L, h.stream(1).receiveLimit)
         assertEquals(1024L, h.stream(1).peerLimit)
         h.session.connected(1, T0 + 3)
-        assertEquals("one OPEN_OK per OPEN", emptyList<String>(), h.texts())
+        assertEquals("one OPEN_OK per OPEN; v2's credit rule follows it with consumed + 4096 (erratum 5)", listOf("CREDIT#1=4096"), h.texts())
     }
 
     /**
@@ -547,7 +552,7 @@ class PipeSessionStreamTest {
     fun deviceDataUpToTheOpenOkLimitIsAcceptedAndOneByteMoreIsAFlowViolation() {
         val h = Device()
         h.hello()
-        val s = h.openStream(1, T0)
+        val s = h.openStream(1, T0, initialCredit = false)
         assertEquals(1024L, s.receiveLimit)
         val bytes = pattern(1024, 7)
         h.pump(1, bytes, T0 + 1)
@@ -564,7 +569,8 @@ class PipeSessionStreamTest {
     fun receiveLimitGrowsOnlyWhenTheCreditIsSubmitted() {
         val h = Device()
         h.hello()
-        val s = h.openStream(1, T0)
+        // The initial CREDIT 4096 stays queued: a later grant coalesces into it, unsent.
+        val s = h.openStream(1, T0, initialCredit = false)
         h.pump(1, pattern(1024, 1), T0 + 1)
         h.session.downConsumed(1, 600)
         assertTrue(h.session.tick(T0 + 2))
@@ -584,7 +590,7 @@ class PipeSessionStreamTest {
     fun dataBeyondTheSubmittedLimitFailsWhileTheCreditIsStillQueued() {
         val h = Device()
         h.hello()
-        h.openStream(1, T0)
+        h.openStream(1, T0, initialCredit = false)
         h.pump(1, pattern(1024, 1), T0 + 1)
         h.session.downConsumed(1, 1024)
         assertTrue(h.session.tick(T0 + 2))
@@ -751,7 +757,8 @@ class PipeSessionStreamTest {
             val early = h.session.tcpRead(1, payload, 0, payload.size)
             val first = h.drain()
             assertEquals("MTU $mtu: OPEN_OK first", "OPEN_OK#1=1024", first[0].text)
-            assertTrue("MTU $mtu: nothing but DATA after it", first.drop(1).all { it.op == OP_DATA })
+            assertEquals("MTU $mtu: then v2's initial CREDIT", "CREDIT#1=4096", first[1].text)
+            assertTrue("MTU $mtu: nothing but DATA after them", first.drop(2).all { it.op == OP_DATA })
             if (early < payload.size) {
                 assertEquals(payload.size - early, h.session.tcpRead(1, payload, early, payload.size - early))
                 h.drain()
@@ -811,7 +818,7 @@ class PipeSessionStreamTest {
         h.hello()
         val s = h.openStream(1, T0)
         var now = T0
-        var last = 1024L
+        var last = s.receiveLimit
         var grants = 0
         for (i in 0 until 40) {
             now += 37
@@ -941,10 +948,12 @@ class PipeSessionStreamTest {
         assertEquals(Rx.ACCEPTED, h.control(OP_CREDIT, 1, u32(2048), T0 + 3))
         assertTrue(h.session.tick(T0 + 3))
         val second = h.drain()
-        assertTrue(second.all { it.op == OP_DATA })
-        assertEquals(976, second.sumOf { it.body.size })
+        // v2: FIN is decided at the send opportunity right after the last DATA went out.
+        assertTrue(second.dropLast(1).all { it.op == OP_DATA })
+        assertEquals(976, second.dropLast(1).sumOf { it.body.size })
+        assertEquals("FIN#1=2000", second.last().text)
         assertTrue(h.session.tick(T0 + 4))
-        assertEquals(listOf("FIN#1=2000"), h.texts())
+        assertEquals(emptyList<String>(), h.texts())
         assertEquals(2000L, s.sent)
 
         assertTrue(h.session.tick(T0 + 5))
@@ -1109,7 +1118,7 @@ class PipeSessionStreamTest {
         assertEquals(300, s2.upBuffered)
         assertEquals(0L, s2.sent)
         assertEquals(1024L, s2.peerLimit)
-        assertEquals(1024L, s2.receiveLimit)
+        assertEquals("the initial CREDIT 4096", 4096L, s2.receiveLimit)
         val copy = ByteArray(4096)
         assertEquals(200, h.session.downPeek(2, copy))
         assertArrayEquals(down2, copy.copyOf(200))
@@ -1137,7 +1146,8 @@ class PipeSessionStreamTest {
         val out = h.drain()
         assertEquals(listOf("RESET#1=$E_TCP", "DATA#2[100]"), out.map { it.text })
         val reset = h.frames[h.frames.size - 2]
-        assertEquals("RESET frame", "0125010003000000020003000b00", hex(reset))
+        // Sequence 5: HELLO_ACK, then OPEN_OK and CREDIT 4096 for each stream.
+        assertEquals("RESET frame", "0225010005000000020003000b00", hex(reset))
         assertNull(h.session.find(1))
         assertEquals(StreamState.OPEN, s2.state)
         assertEquals(100L, s2.sent)
@@ -1220,19 +1230,31 @@ class PipeSessionStreamTest {
 
     // ---- Bounded queues and buffers ----------------------------------------------------------
 
-    /** Handoff: "Reserve eight control-message descriptors ... On control queue overflow fail the session; do not silently drop." */
+    /**
+     * v2 (firmware-009 §5.1): twelve control-message descriptors; on overflow fail the session, do
+     * not silently drop. PONG is a snapshot: an unsent one takes the newest cookie, so a PING flood
+     * costs one entry. Twelve CLOSE_ACKs for a refused id fit; a 13th message is NO_RESOURCES.
+     */
     @Test
     fun controlQueueOverflowFailsTheSessionWithNoResources() {
         run {
             val h = Device()
             h.hello()
-            for (cookie in 1L..8L) assertEquals(Rx.ACCEPTED, h.control(OP_PING, 0, u32(cookie), T0 + cookie))
-            assertEquals("all eight queued replies are delivered", (1..8).map { "PONG#0=$it" }, h.texts())
+            for (cookie in 1L..20L) assertEquals(Rx.ACCEPTED, h.control(OP_PING, 0, u32(cookie), T0 + cookie))
+            assertEquals("one PONG, with the newest cookie", listOf("PONG#0=20"), h.texts())
         }
-        val h = Device()
-        h.hello()
-        for (cookie in 1L..8L) assertEquals(Rx.ACCEPTED, h.control(OP_PING, 0, u32(cookie), T0 + cookie))
-        assertNotEquals(Rx.ACCEPTED, h.control(OP_PING, 0, u32(9), T0 + 9))
+        fun refused(): Device {
+            val h = Device()
+            h.hello()
+            h.verdict = { PipeError.TARGET_DENIED }
+            assertEquals(Rx.ACCEPTED, h.open(1, T0 + 1))
+            assertEquals(listOf("OPEN_ERR#1=$E_TARGET"), h.texts())
+            for (k in 1..12) assertEquals("CLOSE $k", Rx.ACCEPTED, h.control(OP_CLOSE, 1, u16(0), T0 + 1 + k))
+            return h
+        }
+        assertEquals("all twelve queued replies are delivered", List(12) { "CLOSE_ACK#1" }, refused().texts())
+        val h = refused()
+        assertNotEquals(Rx.ACCEPTED, h.control(OP_CLOSE, 1, u16(0), T0 + 20))
         h.assertFailed(E_RESOURCES)
     }
 
@@ -1264,10 +1286,10 @@ class PipeSessionStreamTest {
             val h = Device()
             h.hello()
             val s = h.openStream(1, T0)
-            h.pump(1, pattern(1024, 1), T0 + 1)
+            h.pump(1, pattern(4096, 1), T0 + 1)
             assertTrue(h.session.tick(T0 + 500))
             assertEquals("no credit without consumption", emptyList<String>(), h.texts())
-            assertEquals(1024L, s.receiveLimit)
+            assertEquals(4096L, s.receiveLimit)
             assertEquals(Rx.REJECTED, h.data(1, byteArrayOf(1), T0 + 501))
             h.assertFailed(E_FLOW)
         }
@@ -1327,7 +1349,7 @@ class PipeSessionStreamTest {
 
         val out = ByteArray(VALUE_MAX)
         val n = h.session.failureFrame(out)
-        assertEquals("0125" + "0000" + hex(u32(h.phoneSeq)) + "0200" + "03" + "00" + "0d00", hex(out.copyOf(n)))
+        assertEquals("0225" + "0000" + hex(u32(h.phoneSeq)) + "0200" + "03" + "00" + "0d00", hex(out.copyOf(n)))
     }
 
     @Test
@@ -1400,7 +1422,7 @@ class PipeSessionStreamTest {
 
         fun frame(op: Int, id: Int, flags: Int, body: ByteArray, off: Int = 0, n: Int = body.size): ByteArray {
             val f = ByteArray(HDR + n)
-            f[0] = 1
+            f[0] = VERSION.toByte()
             f[1] = op.toByte()
             put16(f, 2, id)
             put32(f, 4, devSeq)
@@ -1461,8 +1483,8 @@ class PipeSessionStreamTest {
             assertEquals(20, ack.body.size)
             assertArrayEquals(NONCE, ack.body.copyOfRange(0, 8))
             assertTrue(ack.body.copyOfRange(8, 16).any { it != 0.toByte() })
-            assertEquals(2, ack.body[16].toInt())
-            assertEquals(0, ack.body[17].toInt())
+            assertEquals(MAX_STREAMS, ack.body[16].toInt())
+            assertEquals("the session's flags (none here)", 0, ack.body[17].toInt())
             assertEquals(chosen, le16(ack.body, 18))
             devValue = chosen
             assertEquals(PipeSession.State.READY, session.state)
@@ -1471,11 +1493,20 @@ class PipeSessionStreamTest {
         fun open(id: Int, now: Long, type: Int = TYPE_V4, host: ByteArray = V4, port: Int = 443, limit: Long = 1024): Rx =
             control(OP_OPEN, id, openBody(type, host, port, limit), now)
 
-        /** OPEN, the single connect succeeding, and OPEN_OK submitted: DATA may flow both ways. */
-        fun openStream(id: Int, now: Long): PipeSession.Stream {
+        /**
+         * OPEN, the single connect succeeding, and OPEN_OK submitted: DATA may flow both ways. v2's
+         * credit rule (consumed + 4096 against the last grant, erratum 5) follows the relay's
+         * OPEN_OK 1024 with CREDIT 4096 at the same send opportunity; [initialCredit] false leaves
+         * that CREDIT queued (the device's receive limit is then still the OPEN_OK's 1024).
+         */
+        fun openStream(id: Int, now: Long, initialCredit: Boolean = true): PipeSession.Stream {
             assertEquals(Rx.ACCEPTED, open(id, now))
             assertTrue(session.connected(id, now))
-            assertEquals(listOf("OPEN_OK#$id=1024"), texts())
+            if (initialCredit) {
+                assertEquals(listOf("OPEN_OK#$id=1024", "CREDIT#$id=4096"), texts())
+            } else {
+                assertEquals("OPEN_OK#$id=1024", stepMsg()!!.second!!.text)
+            }
             return stream(id)
         }
 
@@ -1490,7 +1521,7 @@ class PipeSessionStreamTest {
             if (size == 0) return null
             val f = buf.copyOf(size)
             assertTrue("frame of $size bytes within value $phoneCap", size in HDR..phoneCap)
-            assertEquals("version", 1, f[0].toInt())
+            assertEquals("version", VERSION, f[0].toInt())
             assertEquals("reserved", 0, f[11].toInt())
             assertEquals("length field", size - HDR, le16(f, 8))
             assertEquals("phone TX sequence", phoneSeq, le32(f, 4))
@@ -1581,6 +1612,9 @@ class PipeSessionStreamTest {
 
     companion object {
         const val T0 = 1_000_000L
+        /** Inner protocol v2 (firmware-009 §5.1): header byte 2, three streams in HELLO/HELLO_ACK. */
+        const val VERSION = 2
+        const val MAX_STREAMS = 3
         const val HDR = 12
         const val VALUE_MAX = 512
         const val FIRST = 0x01
@@ -1664,8 +1698,8 @@ class PipeSessionStreamTest {
 
         fun u32(v: Long): ByteArray = ByteArray(4).also { put32(it, 0, v) }
 
-        /** `nonce:u64, max_streams:u8=2, reserved:u8=0, max_value:u16`. */
-        fun helloBody(maxValue: Int): ByteArray = NONCE + byteArrayOf(2, 0) + u16(maxValue)
+        /** `nonce:u64, max_streams:u8=3, p4Flags:u8=0, max_value:u16` (inner v2). */
+        fun helloBody(maxValue: Int): ByteArray = NONCE + byteArrayOf(MAX_STREAMS.toByte(), 0) + u16(maxValue)
 
         /** `receive_limit:u32, port:u16, address_type:u8, host_length:u8, host[host_length]`. */
         fun openBody(type: Int, host: ByteArray, port: Int, limit: Long = 1024): ByteArray {

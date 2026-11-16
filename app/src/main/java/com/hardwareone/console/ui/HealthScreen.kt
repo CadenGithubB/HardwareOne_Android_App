@@ -36,10 +36,11 @@ import com.hardwareone.console.ui.theme.LocalHwColors
 /**
  * R1 ring health.
  *
- * The ring shares the device's BLE radio with this app, so it is normally NOT connected while
- * you're looking at this — live vitals will read stale or empty, and that is expected rather than
- * a fault. What this page is really for is the data the device already recorded to its sensor log
- * while the ring was on.
+ * The ring card comes from `ring health json`. The ring is a glasses-mode accessory: with
+ * `blemode client` the ring, the glasses, the relay pipe and this console (attached over the phone
+ * link) run together, so its state can be live here. With a direct connection (`openble`, server
+ * mode) the ring is not connected. The charts show the data the device already recorded to its
+ * sensor log while the ring was on.
  *
  * The ring's richer stored history — hourly aggregates, activity buckets, sleep — is not shown
  * because the firmware has no way to read those files back yet (the store is write-only; even the
@@ -96,7 +97,7 @@ private fun RingStateCard(status: HealthStatus?, onToggleLogging: (Boolean) -> U
             Text("No status yet.", color = hw.muted, style = MaterialTheme.typography.bodyMedium)
             return@SectionCard
         }
-        StatRow("Connected", if (status.ringConnected) "yes" else "no — expected while the phone holds the link")
+        StatRow("Connected", if (status.ringConnected) "yes" else "no")
         StatRow("Setup", status.setupState)
         StatRow("History sync", status.historyState)
         Row(
