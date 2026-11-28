@@ -1,1448 +1,1013 @@
 package com.hardwareone.console.pipe
 
-import com.hardwareone.console.pipe.PipeAttPolicy.Action
-import com.hardwareone.console.pipe.PipeAttPolicy.Decision
-import com.hardwareone.console.pipe.PipeSecureChannel.Failure
-import com.hardwareone.console.pipe.PipeSecureChannel.Rx
-import com.hardwareone.console.pipe.PipeSecureChannel.State
-import org.bouncycastle.crypto.digests.SHA256Digest
-import org.bouncycastle.crypto.generators.PKCS5S2ParametersGenerator
-import org.bouncycastle.crypto.params.KeyParameter
 import org.json.JSONObject
-import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
-import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
-import java.math.BigInteger
-import java.nio.ByteBuffer
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
 
 /**
- * Firmware fixture **X2** (`phone_pipe_v1_negative.json`, 40 vectors, copied verbatim from hardwareone-idf
- * `tools/ble_secure/fixtures/`; its SHA-256 is pinned below) imported against the Android side of HW1-PIPE-v1.
+ * Firmware fixture X2, `phone_pipe_v2_negative.json` (131 vectors, inner protocol 1 with the 1.0
+ * extension rules; copied verbatim from hardwareone-idf `tools/ble_secure/fixtures/`, SHA-256
+ * checked), every vector checked ([x2EveryVectorIsChecked] fails on a vector nobody handles). The
+ * checks follow the firmware's reference phone (`hw1peer/tests/test_x2.py`) group for group, on
+ * Android's own [PipeSecureChannel] and [PipeSession] through [V2Link]:
  *
- * X2 has two kinds of vector ([Row.source]):
- *  - `contract` (4, P4 → phone): production P4 bytes that Android **must reject** under the agreed rule named in
- *    `rule`. Each one is delivered to a real [PipeEngine] ([SecureRig]) at the point it belongs, and to a bare
- *    [PipeSecureChannel]; the session must end as [PipeEndKind.AUTH] with no REJECT, no further notification and
- *    one disconnect. AUTH is the one kind on which `PipeRuntime.onSessionEnd` (PhonePipeService.kt) charges the
- *    30 s cooldown (R14, `android_auth_cooldown`), but that charge is NOT exercised here or by any JVM test:
- *    PipeRuntime needs an Android Context, and PipeCooldownTest covers only the [PipeCooldown] class. This file
- *    proves the [PipeEnd] the charge rule reads, not the charge.
- *  - `p4_production` (36): what the production P4 adapter decided about a value. Most are phone → P4 values, so each
- *    is classified for Android in [ROWS]: a value Android's encoder never produces (asserted against Android's code
- *    paths), an Android reaction the vector depends on (its OPEN_OK window, its 0x11 policy, its own stream-0 RESET),
- *    the P4's reply bytes (`p4_sends_hex`) fed back to Android where that makes sense, or the Android counterpart of
- *    a P4-side event (link loss, expiry attribution).
+ *  - **P4 to phone** (`contract`, `contract_synthetic`): the answer the phone owes. Each is replayed
+ *    into a session from X2's `base` point (the MTU-247 X1 session after frame 4, 5 or 6), and the
+ *    session must give exactly the owed answer: a refusal code, CLOSE_ACK on a refused, reset or
+ *    unknown-reason CLOSE, UNSUPPORTED for an unknown op, the end the P4's RESET asks for, or a
+ *    BAD_PROTOCOL / MUST_UNDERSTAND failure. Phone frames the vector itself records are matched
+ *    byte for byte. The outer-layer ones end in the channel before any session exists.
+ *  - **Phone to P4** (`p4_production`): what the production P4 did with a phone frame. The
+ *    phone-side rule is the converse: the session builds the legal frames byte for byte
+ *    ([BYTES]) and never builds the illegal ones ([NEVER]: the session's own frame differs from
+ *    the vector's in exactly the field the vector broke, cut or grew, or the control that would
+ *    build it refuses), or the vector is outer/GATT-only ([OUTER]: checked against the channel
+ *    and [PipeAttPolicy]).
  *
- * Every pipe-stage vector continues the MTU-247 session of X1 (`phone_pipe_v1_sessions.json`, also verbatim) after
- * the phone's pipe HELLO_ACK: phone counter 1 and inner sequence 0 are used, and so are P4 counter 1 and inner
- * sequence 0 (X2 `base.pipe`). The engine tests replay X1 frames 0–6 byte for byte ([x1Prefix]) and then deliver
- * the vector's own P4 values verbatim; any further P4 value is sealed by the kit's [FakeP4] at the next counter.
- * Android's entropy is X1's (phone key, handshake nonce, pipe nonce), so every Android value is comparable byte for
- * byte with the fixture.
- *
- * [ROWS] pins every vector's metadata (direction, source, stage, MTU, `expected`, cooldown, `session_continues`,
- * `p4_error`, `rule`) and names the tests that assert Android's side, so a regenerated fixture that changes an
- * outcome or adds a vector fails [theX2FixtureIsTheFirmwareFileAndEveryVectorIsClassified] until it is reviewed.
- *
- * Timing: three tests wait on real deadlines (two 4.5 s handshake expiries, one 2 s reassembly deadline); the rest
- * are sub-second. No endpoint, address or secret appears beyond the fixtures' synthetic values.
+ * The regenerated fixture's prose labels now match its machine fields and the reference phone:
+ * `p4_hello_v1` (a pre-1.0 P4's 12-byte HELLO under header byte 1) expects BAD_PROTOCOL, which is
+ * what `inner.py` and Android do; `hello_ack_v1_header` and `inner_version_1_after_ready` are the
+ * session's own frames ([BYTES]); `version_reset_after_ready` is what [PipeSession.endSession] (2)
+ * builds ([BYTES], an ordinary peer reset on the P4).
  */
 class PipeFixtureX2NegativeTest {
-    private val rigs = CopyOnWriteArrayList<SecureRig>()
 
-    @After
-    fun closeRigs() {
-        rigs.forEach { it.close() }
+    private class Vector(val o: JSONObject) {
+        val id: String = o.getString("id")
+        val source: String = o.getString("source")
+        val stage: String = o.getString("stage")
+        val frames: List<FxFrame> = framesOf(o.getJSONArray("frames"))
+        val phone: List<FxFrame> get() = frames.filter { !it.fromP4 }
+        val p4: List<FxFrame> get() = frames.filter { it.fromP4 }
     }
 
-    // ---- Fixtures --------------------------------------------------------------------------------
+    private companion object {
+        const val SHA256 = "78a955343bb9a8f8b1e510f948e899c22b78f7453bb4327000fb83064601688d"
+        const val CONTRACT = "contract"
+        const val SYNTHETIC = "synthetic"
+        const val BYTES = "bytes"
+        const val NEVER = "never"
+        const val OUTER = "outer"
+        const val P4_HELLO_V1 = "p4_hello_v1"
 
-    private object X2 {
-        const val PATH = "/pipe/phone_pipe_v1_negative.json"
-        const val SHA256 = "7b2722a4e6d1590785615068ea529eb661fa49d23b2eed5893a0a063f7588460"
-        val raw: ByteArray by lazy { resource(PATH) }
-        val json: JSONObject by lazy { JSONObject(String(raw, Charsets.UTF_8)) }
-        val vectors: List<JSONObject> by lazy { json.getJSONArray("vectors").let { a -> List(a.length()) { a.getJSONObject(it) } } }
-
-        fun vector(id: String): JSONObject = vectors.single { it.getString("id") == id }
-        fun frames(id: String): List<JSONObject> = framesOf(vector(id))
-        fun valueHex(id: String, i: Int): String = frames(id)[i].also { assertEquals(i, it.getInt("i")) }.getString("value_hex")
-        fun value(id: String, i: Int): ByteArray = hex(valueHex(id, i))
-        fun innerHex(id: String, i: Int): String = frames(id)[i].getString("inner_hex")
-        fun bodyHex(id: String, i: Int): String = frames(id)[i].getString("body_hex")
-        fun sends(id: String): List<ByteArray> = vector(id).getJSONArray("p4_sends_hex").let { a -> List(a.length()) { hex(a.getString(it)) } }
-    }
-
-    private object X1 {
-        const val PATH = "/pipe/phone_pipe_v1_sessions.json"
-        const val SHA256 = "19ce9539fdd676eefa3ad624625a6772a399c6e3662efe7c7bdf8585bfc758c9"
-        val raw: ByteArray by lazy { resource(PATH) }
-        val json: JSONObject by lazy { JSONObject(String(raw, Charsets.UTF_8)) }
-        val mtu247: JSONObject by lazy {
-            json.getJSONArray("sessions").let { a -> List(a.length()) { a.getJSONObject(it) } }.single { it.getInt("att_mtu") == 247 }
+        val vectors: Map<String, Vector> by lazy {
+            val a = X2.json.getJSONArray("vectors")
+            (0 until a.length()).map { Vector(a.getJSONObject(it)) }.associateBy { it.id }
         }
-
-        fun bytes(name: String): ByteArray = hex(json.getString(name))
-        fun valueHex(i: Int): String = framesOf(mtu247)[i].also { assertEquals(i, it.getInt("i")) }.getString("value_hex")
-        fun value(i: Int): ByteArray = hex(valueHex(i))
-        fun innerHex(i: Int): String = framesOf(mtu247)[i].getString("inner_hex")
-        val psk: ByteArray get() = bytes("psk_hex")
-        val p4PipeNonce: ByteArray get() = hex(json.getJSONObject("pipe_nonces").getString("p4_hex"))
-        val phonePipeNonce: ByteArray get() = hex(json.getJSONObject("pipe_nonces").getString("phone_hex"))
+        /** The X2 generator's PING cookie. */
+        val COOKIE = hex("09080706")
+        val X1_247: List<FxFrame> by lazy { x1Frames(247) }
     }
 
-    /**
-     * One X2 vector as this file reads it: its pinned metadata, what Android must do, and the tests (methods of this
-     * class) that assert it. [cooldown] is `auth_cooldown` (the P4's charge) for `p4_production` and
-     * `android_auth_cooldown` for `contract`; [continues] and [p4Error] (the adapter's end reason, "None" while the
-     * session continues) are null for `contract`.
-     */
-    private class Row(
-        val id: String,
-        val direction: String,
-        val source: String,
-        val stage: String,
-        val mtu: Int,
-        val expected: String,
-        val cooldown: Boolean,
-        val continues: Boolean?,
-        val p4Error: String?,
-        val rule: String?,
-        val android: String,
-        val tests: List<String>,
-    )
+    private val checks = LinkedHashMap<String, Pair<String, (Vector) -> Unit>>()
 
-    companion object {
-        private const val V247 = 244
-        private const val P247 = 219
-
-        private fun resource(path: String): ByteArray =
-            (PipeFixtureX2NegativeTest::class.java.getResourceAsStream(path) ?: throw AssertionError("missing test resource $path"))
-                .use { it.readBytes() }
-
-        private fun framesOf(v: JSONObject): List<JSONObject> = v.getJSONArray("frames").let { a -> List(a.length()) { a.getJSONObject(it) } }
-
-        private fun sha256(bytes: ByteArray): String = toHex(MessageDigest.getInstance("SHA-256").digest(bytes))
-
-        /** The wire counter of a secure DATA value (u64 big-endian after the type byte). */
-        private fun counterOf(value: ByteArray): Long = ByteBuffer.wrap(value, 1, 8).long
-
-        private fun ms(fromNanos: Long, toNanos: Long): Double = (toNanos - fromNanos) / 1_000_000.0
-
-        /** PSK of the X1 passphrase through Android's own entry rule and derivation. */
-        private val syntheticPsk: ByteArray by lazy {
-            PipeSecret.derivePsk((PipeSecret.normalize(X1.json.getString("passphrase_utf8")) as PipeSecret.Result.Ok).bytes)
-        }
-
-        /** `wrong_passphrase` frame 3 note: "sealed with keys from WrongPipe!456". */
-        private const val WRONG_PASSPHRASE = "WrongPipe!456"
-
-        private val wrongPsk: ByteArray by lazy {
-            PipeSecret.derivePsk((PipeSecret.normalize(WRONG_PASSPHRASE) as PipeSecret.Result.Ok).bytes)
-        }
-
-        // Test names, referenced from ROWS and checked by reflection.
-        private const val T_META = "theX2FixtureIsTheFirmwareFileAndEveryVectorIsClassified"
-        private const val T_X1 = "pipeVectorsContinueTheMtu247X1SessionWhichIsTheGolden"
-        private const val T_C_TAMPERED_ACK = "contractTamperedConfirmAckEndsAuthWithNoRejectAndADisconnect"
-        private const val T_C_REJECT = "contractP4RejectInEitherHandshakePhaseEndsAuthWithNoFurtherValue"
-        private const val T_C_ZERO_KEY = "contractZeroDevicePublicKeyEndsAuthBeforeAnyConfirm"
-        private const val T_C_REPLAY = "contractReplayedP4DataAfterReadyEndsAuthWithNoReset"
-        private const val T_C_CHANNEL = "contractVectorsFailThePipeSecureChannelForGood"
-        private const val T_P4_REJECT = "theP4RejectThatEndsEachHandshakeVectorEndsTheAndroidSessionAsAuth"
-        private const val T_WRONG = "aWrongPassphraseMakesAndroidSendExactlyTheVectorsConfirm"
-        private const val T_CONSOLE = "theConsoleDomainConfirmIsNothingThePipeChannelCanDerive"
-        private const val T_TAMPERED = "tamperedVectorsDifferFromAndroidsOwnValuesInExactlyTheLastBit"
-        private const val T_PUBKEY = "androidsPublicKeyIsNeverZeroOrLowOrder"
-        private const val T_HELLO = "androidsFirstValueIsTheFullHelloAndItNeverSendsReject"
-        private const val T_EARLY_DATA = "androidSealsNoDataBeforeConfirmAck"
-        private const val T_PEER_SILENT = "androidAnswersHelloAckAtOnceAndAMissingConfirmAckIsAPeerExpiry"
-        private const val T_LOCAL_STALL = "aHelloAckThatNeverArrivesIsAPeerExpiryOnAndroid"
-        private const val T_LOSS_BEFORE_ACK = "linkLossBeforeHelloAckIsTransport"
-        private const val T_LOSS_AFTER_CONFIRM = "linkLossAfterConfirmIsTransport"
-        private const val T_MTU = "anMtuBelow64IsRefusedBeforeAnySession"
-        private const val T_0X11 = "everyAndroid0x11CccdAnswerStartsNothing"
-        private const val T_ENCODER = "androidsEncoderReproducesEveryPhoneDataValueBelowTheCounterLimit"
-        private const val T_P4_VALUES = "androidOpensEveryP4DataValueInTheVectors"
-        private const val T_TX_COUNTERS = "androidSendCountersRiseByOneAndNeverRepeat"
-        private const val T_RX_COUNTERS = "androidReceiveCountersFollowTheVectorsRules"
-        private const val T_MAX = "androidNeverEmitsCounterTwoToTheSixtyFourMinusOne"
-        private const val T_NO_PLAIN = "androidSendsNoHelloPlaintextOrShortValueAfterTheHandshake"
-        private const val T_WINDOW = "androidStopsAtTheP4WindowWithTheVectorsOwnDataValues"
-        private const val T_OPEN_OK = "androidGrantsOpenOk1024AndNoCreditAheadOfP4Data"
-        private const val T_VPN = "aDownVpnGivesTheVectorsOpenErr5AndTheSessionContinues"
-        private const val T_LATE_CLOSE = "aFailedConnectGivesOpenErr7AndAndroidNeverSendsTheLateClose"
-        private const val T_RESET0 = "androidsOwnStreamZeroResetIsTheVectorsValue"
-        private const val T_SERVICE_CHANGED = "linkLossAfterServiceChangedIsTransportWithNoReset"
-
-        private const val P2D = "phone_to_p4"
-        private const val D2P = "p4_to_phone"
-        private const val PROD = "p4_production"
-        private const val CONTRACT = "contract"
-        private const val HS = "handshake"
-        private const val PIPE = "pipe"
-        private const val TRANSPORT = "transport"
-        private const val REJECT_COOLDOWN = "REJECT, teardown, cooldown"
-        private const val TEARDOWN_COOLDOWN = "teardown, cooldown"
-        private const val TEARDOWN_NO_COOLDOWN = "teardown, no cooldown"
-
-        private fun prod(id: String, stage: String, expected: String, cooldown: Boolean, continues: Boolean, p4Error: String, android: String, vararg tests: String, mtu: Int = 247) =
-            Row(id, P2D, PROD, stage, mtu, expected, cooldown, continues, p4Error, null, android, tests.toList())
-
-        private fun contract(id: String, expected: String, rule: String, stage: String, android: String, vararg tests: String) =
-            Row(id, D2P, CONTRACT, stage, 247, expected, true, null, null, rule, android, tests.toList())
-
-        /** All 40 vectors in fixture order. */
-        private val ROWS: List<Row> = listOf(
-            prod("wrong_passphrase", HS, REJECT_COOLDOWN, true, false, "Unauthorized",
-                "Android, given the wrong passphrase, sends exactly the vector's CONFIRM; the P4's REJECT then ends Android AUTH (NOT_AUTHORIZED).",
-                T_WRONG, T_P4_REJECT),
-            prod("console_domain", HS, REJECT_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: the vector is the console derivation (reference-checked); the pipe salt and HKDF info are HW1-PIPE-v1, so even the console PSK gives a different CONFIRM. P4 REJECT → AUTH.",
-                T_CONSOLE, T_P4_REJECT),
-            prod("tampered_confirm", HS, REJECT_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: Android's CONFIRM is the deterministic golden value, one bit away from the vector. P4 REJECT → AUTH.",
-                T_TAMPERED, T_P4_REJECT),
-            prod("zero_public_key", HS, REJECT_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: Android's public key is X25519(clamped scalar), never zero, and the P4's shared secret with it is never zero. P4 REJECT → AUTH.",
-                T_PUBKEY, T_P4_REJECT),
-            prod("low_order_public_key", HS, REJECT_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: as zero_public_key, for the order-8 point. P4 REJECT → AUTH.",
-                T_PUBKEY, T_P4_REJECT),
-            prod("phone_sends_reject", HS, REJECT_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: Android's first value is always the 49-byte HELLO and no value of Android's starts with 05 (R14). P4 REJECT → AUTH.",
-                T_HELLO, T_P4_REJECT),
-            prod("short_hello", HS, REJECT_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: Android's HELLO is always 49 bytes; the vector is it minus the last byte. P4 REJECT → AUTH.",
-                T_HELLO, T_P4_REJECT),
-            prod("data_before_confirm", HS, REJECT_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: seal() is null until CONFIRM_ACK verifies, and the engine sends only HELLO and CONFIRM before it. P4 REJECT → AUTH.",
-                T_EARLY_DATA, T_P4_REJECT),
-            prod("peer_silent_after_hello_ack", HS, "teardown, cooldown, no REJECT", true, false, "Unauthorized",
-                "Android answers HELLO_ACK with CONFIRM well inside the 1 s stall bound; if no CONFIRM_ACK follows, Android's own 4.5 s expiry is a peer expiry: AUTH (DEADLINE), no REJECT, before the P4's 5 s.",
-                T_PEER_SILENT),
-            prod("secure_expiry_local_stall", HS, "teardown, no cooldown (A-5: the P4 owed the next step)", false, false, "Deadline",
-                "Android counterpart: HELLO completed and no HELLO_ACK arrives, so Android (which owed nothing) ends AUTH (DEADLINE) at 4.5 s. Each side attributes locally (A-5); Android charges where the P4 does not.",
-                T_LOCAL_STALL),
-            prod("hello_ack_completion_timeout", HS, TEARDOWN_NO_COOLDOWN, false, false, "Deadline",
-                "Android counterpart: the P4's teardown reaches Android as link loss before HELLO_ACK: TRANSPORT (CANCELLED), no cooldown, nothing more sent.",
-                T_LOSS_BEFORE_ACK),
-            prod("disconnect_during_handshake", HS, TEARDOWN_NO_COOLDOWN, false, false, "Connect",
-                "Android counterpart: HELLO_ACK → X1 CONFIRM, then link loss: TRANSPORT (CANCELLED), no cooldown, nothing more sent.",
-                T_LOSS_AFTER_CONFIRM),
-            prod("mtu_63", TRANSPORT, "no CCCD write, teardown, no cooldown", false, false, "Connect",
-                "Android counterpart: a CCCD enable at MTU 63 gets 0x0d and admits nothing; PipeEngine.begin refuses MTU 63 and accepts 64.",
-                T_MTU, mtu = 63),
-            prod("cccd_refused_0x11", TRANSPORT, TEARDOWN_NO_COOLDOWN, false, false, "Protocol",
-                "Android's own decision: 0x11 for another admitted device, cooldown or not ready, and a blocked engine (begin() false while a session exists) answers 0x11; the refused link gets nothing.",
-                T_0X11),
-            prod("counter_gap_allowed", PIPE, "both accepted; P4 answers each PING", false, true, "None",
-                "Encoder parity at counters 7 and 9; Android itself never gaps (counters +1); the P4 PONGs decrypt on Android; RX mirror accepts gaps. Engine feed N/A: Android PINGs only with a live stream.",
-                T_ENCODER, T_P4_VALUES, T_TX_COUNTERS, T_RX_COUNTERS),
-            prod("counter_regression_after_gap", PIPE, TEARDOWN_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: Android's counter only rises by one; encoder parity at 7, 9, 8; RX mirror rejects 8 after 9 (AUTH).",
-                T_ENCODER, T_P4_VALUES, T_TX_COUNTERS, T_RX_COUNTERS),
-            prod("replayed_counter", PIPE, TEARDOWN_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: the same inner frame sealed again gets the next counter and a different value; Android never resubmits (R10).",
-                T_ENCODER, T_P4_VALUES, T_TX_COUNTERS),
-            prod("counter_2_pow_63", PIPE, "accepted", false, true, "None",
-                "Encoder parity at 2^63 (unsigned), then 2^63+1; RX mirror accepts 2^63 and then refuses a small counter.",
-                T_ENCODER, T_P4_VALUES, T_MAX, T_RX_COUNTERS),
-            prod("counter_max_once", PIPE, "first accepted, second: teardown, cooldown", true, false, "Unauthorized",
-                "Never emitted: seal() at 2^64−1 returns null (EXHAUSTED) and the engine then ends TRANSPORT (NO_RESOURCES) with nothing sent; RX mirror accepts 2^64−1 once (A-6).",
-                T_MAX, T_P4_VALUES, T_RX_COUNTERS),
-            prod("tampered_data_tag", PIPE, TEARDOWN_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: Android's counter-2 PING is replayed_counter frame 0, one bit away from the vector.",
-                T_TAMPERED),
-            prod("plaintext_after_handshake", PIPE, TEARDOWN_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: the vector is the inner PING in clear; every post-handshake Android value is 0x10 DATA the reference P4 opens.",
-                T_NO_PLAIN, T_WINDOW),
-            prod("secure_hello_after_ready", PIPE, TEARDOWN_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: hello() throws on an established channel; one HELLO per session, first.",
-                T_NO_PLAIN, T_HELLO),
-            prod("truncated_data", PIPE, TEARDOWN_COOLDOWN, true, false, "Unauthorized",
-                "Never emitted: the vector is Android's own counter-2 value cut to 24 bytes; Android's values are inner + 25 ≥ 37 bytes.",
-                T_NO_PLAIN, T_WINDOW),
-            prod("oversize_value", PIPE, "teardown, no cooldown (refused before decryption)", false, false, "Protocol",
-                "Never emitted: V(247) = 244 and P = 219; Android's fullest values are exactly 244 bytes (the vector is 245).",
-                T_WINDOW),
-            prod("inner_sequence_gap", PIPE, TEARDOWN_NO_COOLDOWN, false, false, "Protocol",
-                "Never emitted: Android's inner sequence is contiguous from 0 in every engine run (consumed only at accept); encoder parity for the vector's bytes.",
-                T_ENCODER, T_WINDOW),
-            prod("inner_version_2", PIPE, TEARDOWN_NO_COOLDOWN, false, false, "Protocol",
-                "Never emitted: every Android inner frame has version 1; encoder parity.",
-                T_ENCODER, T_WINDOW),
-            prod("frame_for_future_stream", PIPE, TEARDOWN_NO_COOLDOWN, false, false, "Protocol",
-                "Never emitted: Android addresses only stream 0 or a stream the P4 opened; encoder parity.",
-                T_ENCODER, T_WINDOW),
-            prod("phone_reset_stream_0", PIPE, TEARDOWN_NO_COOLDOWN, false, false, "Deadline",
-                "Android's own value: an inner failure (2 s reassembly DEADLINE) makes Android send exactly this RESET 13 at counter 2, then disconnect; PROTOCOL end, no cooldown on either side.",
-                T_RESET0, T_ENCODER),
-            prod("open_ok_window_4097", PIPE, TEARDOWN_NO_COOLDOWN, false, false, "Protocol",
-                "Never emitted: Android's OPEN_OK to the vector's OPEN is X1's window 1024 (credit_beyond frame 1), within 1..4096.",
-                T_OPEN_OK, T_ENCODER, T_P4_VALUES),
-            prod("open_ok_window_4096", PIPE, "accepted", false, true, "None",
-                "Android sends 1024, not 4096; both are inside the P4's 1..4096.",
-                T_OPEN_OK, T_ENCODER, T_P4_VALUES),
-            prod("credit_beyond_sent_plus_4096", PIPE, TEARDOWN_NO_COOLDOWN, false, false, "Flow",
-                "Never emitted: no CREDIT without P4 data; after 600 P4 bytes every CREDIT ≤ 600 + 4096 and the last is exactly 4696.",
-                T_OPEN_OK, T_ENCODER, T_P4_VALUES),
-            prod("credit_repeat_tolerated", PIPE, "accepted", false, true, "None",
-                "Never emitted (tolerated anyway): Android's CREDITs strictly increase and none repeats the current limit.",
-                T_OPEN_OK, T_ENCODER, T_P4_VALUES),
-            prod("receive_window_overflow", PIPE, TEARDOWN_NO_COOLDOWN, false, false, "Flow",
-                "Never emitted: with the vector's 1025 bytes queued, Android sends frames 2–5 byte for byte, then 196 bytes (not 197), and waits for the P4's CREDIT.",
-                T_WINDOW, T_ENCODER, T_P4_VALUES),
-            prod("open_err_vpn", PIPE, "stream ends with Vpn, session continues", false, true, "None",
-                "Android's own value: VPN down → exactly the vector's OPEN_ERR 5, no connect, the session stays READY (answers a PING).",
-                T_VPN, T_ENCODER, T_P4_VALUES),
-            prod("late_close_for_ended_stream", PIPE, "CLOSE_ACK, session continues", false, true, "None",
-                "Android's OPEN_ERR 7 is the vector's frame 1; Android never sends the late CLOSE; the P4's CLOSE_ACK for the retired ID is discarded and the session stays READY.",
-                T_LATE_CLOSE, T_ENCODER, T_P4_VALUES),
-            prod("service_changed_after_ready", PIPE, TEARDOWN_NO_COOLDOWN, false, false, "Protocol",
-                "Android counterpart: the P4's teardown reaches Android as link loss at READY: TRANSPORT (CANCELLED), no RESET, no cooldown.",
-                T_SERVICE_CHANGED),
-            contract("tampered_confirm_ack", "disconnect, no REJECT", "R14 invalid authentication", HS,
-                "Engine: AUTH (BAD_PROTOCOL), nothing after CONFIRM, one disconnect. Channel: Invalid, FAILED/AUTH, terminal.",
-                T_C_TAMPERED_ACK, T_C_CHANNEL),
-            contract("p4_reject", "disconnect", "R14 REJECT counts only during the handshake", HS,
-                "Engine, after HELLO and after CONFIRM: AUTH (NOT_AUTHORIZED), nothing more, one disconnect. Channel: Rejected(2), FAILED/AUTH.",
-                T_C_REJECT, T_C_CHANNEL),
-            contract("zero_device_public_key", "disconnect", "R4 low-order or zero X25519 is an authentication failure", HS,
-                "Engine: AUTH (BAD_PROTOCOL) with no CONFIRM, one disconnect. Channel: Invalid, FAILED/AUTH.",
-                T_C_ZERO_KEY, T_C_CHANNEL),
-            contract("replayed_p4_data", "disconnect", "R6 strict increase, R14 crypto failure", PIPE,
-                "Engine after X1's HELLO_ACK: AUTH (BAD_PROTOCOL), authenticated and ready, no RESET (R7), one disconnect. Channel: Invalid, terminal.",
-                T_C_REPLAY, T_C_CHANNEL),
-        )
-    }
-
-    // ---- Rigs and helpers ------------------------------------------------------------------------
-
-    /** An engine with X1's entropy on both sides; [psk] is Android's, the fake P4 always has X1's. */
-    private fun rig(psk: ByteArray = X1.psk): SecureRig = SecureRig(
-        mtu = 247,
-        psk = psk,
-        p4Psk = X1.psk,
-        random = FakeRandom(X1.bytes("phone_nonce_hex"), X1.phonePipeNonce),
-        phoneKey = X1.bytes("phone_private_key_hex"),
-        p4Key = X1.bytes("device_private_key_hex"),
-        p4Nonce = X1.bytes("device_nonce_hex"),
-        p4InnerNonce = X1.p4PipeNonce,
-    ).also {
-        // Every P4 handshake value in this file is a fixture value, written by the test.
-        it.autoHandshake = false
-        rigs += it
-    }
-
-    /** X1 frame 0 (the CCCD enable, answered 0x00) at MTU 247, then Android's HELLO, which must be X1 frame 1. */
-    private fun admit(r: SecureRig) {
-        assertTrue("CCCD enable admitted", r.begin())
-        r.subscribe()
-        Poll.until("HELLO") { r.link.sent.size == 1 }
-        assertEquals("HELLO", X1.valueHex(1), toHex(r.link.sent[0].value))
-        r.awaitQuiet()
-    }
-
-    /** Writes one P4 value and waits until Android has submitted [values] values in all, every one completed. */
-    private fun writeAndAwait(r: SecureRig, value: ByteArray, values: Int) {
-        r.write(value)
-        Poll.until("$values phone values") { r.link.sent.size == values }
-        r.awaitQuiet()
-    }
-
-    /**
-     * The MTU-247 X1 session through the phone's pipe HELLO_ACK (frames 0–6), every Android value checked against
-     * X1. Afterwards the fake P4 seals at counter 2 and inner sequence 1, where X2's pipe vectors continue.
-     */
-    private fun x1Prefix(r: SecureRig) {
-        admit(r)
-        writeAndAwait(r, X1.value(2), 2)
-        assertEquals("CONFIRM", X1.valueHex(3), toHex(r.link.sent[1].value))
-        r.write(X1.value(4))
-        r.awaitStage("secure")
-        writeAndAwait(r, X1.value(5), 3)
-        assertEquals("pipe HELLO_ACK", X1.valueHex(6), toHex(r.link.sent[2].value))
-        r.awaitStage("ready")
-        assertEquals(X1.innerHex(6), r.sync().single().frame.hexString)
-        r.p4.txCounter = 2
-        r.p4.inner.seq = 1
-    }
-
-    /**
-     * The session's PipeEnd is [expected] in full, reported once with the engine idle, after exactly [values]
-     * submissions (nothing after the vector frame unless counted), never a REJECT, and [disconnects] disconnect()
-     * calls, all before the PipeEnd.
-     */
-    private fun assertEnded(r: SecureRig, expected: PipeEnd, values: Int, disconnects: Int, timeoutMs: Long = 7_000): EndRecord {
-        val end = r.awaitEnd(timeoutMs = timeoutMs)
-        Thread.sleep(250)
-        r.sync()
-        assertEquals(expected, end.end)
-        assertEquals("PipeEnd once", 1, r.endsOf().size)
-        assertFalse("the engine is idle when PipeEnd arrives", end.activeAtEnd)
-        assertEquals("values submitted before PipeEnd", values, end.sentAtEnd)
-        assertEquals("values submitted in all", values, r.link.sent.size)
-        assertNoReject(r)
-        assertEquals("disconnect() before PipeEnd", disconnects, end.disconnectsAtEnd)
-        assertEquals("disconnect() in all", disconnects, r.link.disconnects.size)
-        return end
-    }
-
-    /** R14: Android never sends REJECT (type 05); PipeSecureChannel has no encoder for it. */
-    private fun assertNoReject(r: SecureRig) {
-        for (s in r.link.sent) assertNotEquals("value #${s.index} is a REJECT", 0x05, s.value[0].toInt() and 0xff)
-    }
-
-    /**
-     * Everything Android sent in a pipe-stage run is legal for the P4: X1's HELLO then CONFIRM, then only secure DATA
-     * the reference P4 opens at counters 1, 2, 3, … with inner sequences 0, 1, 2, …, every value ≤ V = 244 and inner
-     * frame ≤ P = 219, version 1, legal framing (kit `assertWellFormed`), no REJECT, and only stream 0 or a stream
-     * the P4 opened ([opened]).
-     */
-    private fun assertPipeValuesWellFormed(r: SecureRig, opened: Set<Int>) {
-        r.assertWellFormed(P247)
-        val values = r.link.sent.map { it.value }
-        assertEquals("HELLO first", X1.valueHex(1), toHex(values[0]))
-        assertEquals("CONFIRM second", X1.valueHex(3), toHex(values[1]))
-        for ((i, v) in values.withIndex()) {
-            if (i < 2) continue
-            assertEquals("value #$i is secure DATA", 0x10, v[0].toInt() and 0xff)
-            assertTrue("value #$i carries a whole inner header", v.size >= PipeSecureChannel.OVERHEAD + PipeWire.HEADER)
-            assertTrue("value #$i within V", v.size <= V247)
-        }
-        assertNoReject(r)
-        for (f in r.sync()) {
-            assertEquals("$f version", 1, f.frame.version)
-            assertTrue("$f addresses stream 0 or one the P4 opened", f.id == 0 || f.id in opened)
+    private fun check(kind: String, vararg ids: String, fn: (Vector) -> Unit) {
+        for (id in ids) {
+            assertTrue("unknown vector $id", id in vectors)
+            assertTrue("checked twice: $id", id !in checks)
+            checks[id] = kind to fn
         }
     }
 
-    private fun cccd(value: ByteArray, mtu: Int = 247, otherAdmitted: Boolean = false, coolingDown: Boolean = false, ready: Boolean = true) =
-        PipeAttPolicy.cccdWrite(
-            isCccd = true, responseNeeded = true, preparedWrite = false, offset = 0, value = value, admitted = false,
-            otherAdmitted = otherAdmitted, coolingDown = coolingDown, ready = ready, mtu = mtu,
-        )
-
-    /** Moves the engine's live channel counters, under the engine lock, as PipeExhaustionTest does for streams. */
-    private fun setEngineCounters(engine: PipeEngine, tx: Long, rx: Long) {
-        val lock = PipeEngine::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(engine) as ReentrantLock
-        val channel = PipeEngine::class.java.getDeclaredField("channel").apply { isAccessible = true }
-        lock.withLock { (channel.get(engine) as PipeSecureChannel).setCountersForTest(tx, rx) }
+    private fun runGroup(kind: String): Int {
+        register()
+        var ran = 0
+        for ((id, c) in checks) if (c.first == kind) {
+            try {
+                c.second(vectors.getValue(id))
+            } catch (e: AssertionError) {
+                throw AssertionError("vector $id: ${e.message}", e)
+            }
+            ran++
+        }
+        return ran
     }
 
-    private fun channel(psk: ByteArray = X1.psk, privateKey: ByteArray = X1.bytes("phone_private_key_hex")) =
-        PipeSecureChannel(psk, FakeRandom(X1.bytes("phone_nonce_hex")), privateKey)
+    // ---- helpers ------------------------------------------------------------------------------
 
-    private fun awaitingHelloAck(psk: ByteArray = X1.psk) = channel(psk).also { assertEquals(X1.valueHex(1), toHex(it.hello())) }
-
-    private fun awaitingConfirmAck() = awaitingHelloAck().also { assertEquals(X1.valueHex(3), toHex(reply(it.receive(X1.value(2))))) }
-
-    private fun established() = awaitingConfirmAck().also { assertSame(Rx.Established, it.receive(X1.value(4))) }
-
-    /** X1 frames 5 and 6 through the channel: P4 counter 1 consumed, phone counter 1 used. */
-    private fun afterX1Prefix() = established().also {
-        assertEquals(X1.innerHex(5), toHex(data(it.receive(X1.value(5)))))
-        assertEquals(X1.valueHex(6), toHex(it.seal(hex(X1.innerHex(6)))!!))
-    }
-
-    private fun reply(rx: Rx): ByteArray {
-        assertTrue("expected Reply, got $rx", rx is Rx.Reply)
-        return (rx as Rx.Reply).value
-    }
-
-    private fun data(rx: Rx): ByteArray {
-        assertTrue("expected Data, got $rx", rx is Rx.Data)
-        return (rx as Rx.Data).plaintext
-    }
-
-    /** FAILED with [failure]; nothing can be sealed and the genuine [next] value cannot revive it. */
-    private fun assertFailedForGood(ch: PipeSecureChannel, failure: Failure, next: ByteArray) {
-        assertEquals(State.FAILED, ch.state)
-        assertEquals(failure, ch.failure)
-        assertNull("nothing is sealed after the failure", ch.seal(ByteArray(PipeWire.HEADER)))
-        assertSame("the genuine next value cannot revive the channel", Rx.Invalid, ch.receive(next))
-        assertEquals("the first failure stays", failure, ch.failure)
-    }
-
-    /** (index, xor) of every differing byte of two equal-length values. */
-    private fun diff(a: ByteArray, b: ByteArray): List<Pair<Int, Int>> {
-        assertEquals("lengths", a.size, b.size)
-        return a.indices.filter { a[it] != b[it] }.map { it to ((a[it].toInt() xor b[it].toInt()) and 0xff) }
-    }
-
-    // ---- The fixture itself ----------------------------------------------------------------------
+    private fun cookies(vararg c: ByteArray) = FixedRandom(ArrayDeque(c.toList()))
 
     /**
-     * The resource is the firmware's X2 file (SHA-256 as in firmware-007.md) with exactly the 40 vectors of [ROWS],
-     * in order; each vector's direction, source, stage, MTU, `expected`, cooldown flag, `session_continues`,
-     * `p4_phase`, `p4_error`, `rule` and key set are the ones this file was written against. Every test a row names
-     * exists, and every test here (except this one and the X1 check) covers at least one vector.
+     * X2's base point on the MTU-247 X1 session: the P4 HELLO (frame 5) delivered and, with
+     * [throughHelloAck], the phone HELLO_ACK (frame 6) sent and checked byte for byte.
      */
-    @Test
-    fun theX2FixtureIsTheFirmwareFileAndEveryVectorIsClassified() {
-        assertEquals(X2.SHA256, sha256(X2.raw))
-        assertEquals(ROWS.map { it.id }, X2.vectors.map { it.getString("id") })
-        val prodKeys = setOf("id", "direction", "source", "stage", "att_mtu", "description", "expected", "p4_sends_hex",
-            "session_continues", "p4_phase", "auth_cooldown", "p4_error", "frames")
-        val contractKeys = setOf("id", "direction", "source", "stage", "att_mtu", "description", "expected",
-            "android_auth_cooldown", "rule", "frames")
-        for (row in ROWS) {
-            val v = X2.vector(row.id)
-            val id = row.id
-            assertEquals(id, row.direction, v.getString("direction"))
-            assertEquals(id, row.source, v.getString("source"))
-            assertEquals(id, row.stage, v.getString("stage"))
-            assertEquals(id, row.mtu, v.getInt("att_mtu"))
-            assertEquals(id, row.expected, v.getString("expected"))
-            if (row.source == CONTRACT) {
-                assertEquals(id, contractKeys, v.keySet())
-                assertEquals(id, row.cooldown, v.getBoolean("android_auth_cooldown"))
-                assertEquals(id, row.rule, v.getString("rule"))
-                assertEquals("$id: one P4 → phone value", 1, framesOf(v).size)
-                assertEquals(id, D2P, framesOf(v).single().getString("dir"))
+    private fun pipeBase(
+        throughHelloAck: Boolean = true,
+        relayOn: Boolean = true,
+        consoleWanted: Boolean = true,
+        answer: (PipeTarget) -> PipeError? = { null },
+        acceptAtOnce: Set<Int> = emptySet(),
+        random: FixedRandom = FixedRandom(),
+    ): V2Link {
+        val link = V2Link(247, X1_247[4].t, relayOn, consoleWanted, answer, acceptAtOnce, random)
+        if (throughHelloAck) {
+            val hello = X1_247[5]
+            val ack = X1_247[6]
+            assertTrue(link.p4(hello.value, hello.t))
+            val sent = link.step(ack.t)
+            assertTrue("HELLO_ACK differs from X1 frame 6", sent != null && sent.value.contentEquals(ack.value))
+            link.sent.clear()
+        }
+        return link
+    }
+
+    /** The pipe_hello base for a phone answer: the P4's pipe HELLO (X1 frame 5) delivered. */
+    private fun helloLink(relayOn: Boolean = true, consoleWanted: Boolean = true): V2Link {
+        val link = pipeBase(throughHelloAck = false, relayOn = relayOn, consoleWanted = consoleWanted)
+        assertTrue(link.p4(X1_247[5].value, X1_247[5].t))
+        return link
+    }
+
+    /**
+     * Plays [v] against [link]: P4 frames at their `t_ms` ([pre] runs just before one), [actions]
+     * at the time of the phone frame they cause, the session stepped every millisecond in between
+     * and [settle] ms after.
+     */
+    private fun scenario(
+        link: V2Link, v: Vector, actions: Map<Int, (PipeSession, Long) -> Unit> = emptyMap(),
+        pre: Map<Int, (PipeSession, Long) -> Unit> = emptyMap(), start: Long = 91, settle: Long = 400,
+    ): V2Link {
+        var t = start
+        for (f in v.frames) {
+            while (t < f.t) link.step(t++)
+            if (f.fromP4) {
+                pre[f.i]?.invoke(link.session, t)
+                link.p4(f.value, t)
             } else {
-                assertEquals(id, prodKeys, v.keySet())
-                assertEquals(id, row.cooldown, v.getBoolean("auth_cooldown"))
-                assertEquals(id, row.continues, v.getBoolean("session_continues"))
-                assertEquals(id, if (row.continues!!) "pipe" else "retiring", v.getString("p4_phase"))
-                assertEquals(id, row.p4Error, v.getString("p4_error"))
+                actions[f.i]?.invoke(link.session, t)
             }
-            assertTrue("$id names a test", row.tests.isNotEmpty())
-            for (t in row.tests) assertNotNull("$id → $t is a @Test", javaClass.getMethod(t).getAnnotation(Test::class.java))
         }
-        assertEquals(listOf("tampered_confirm_ack", "p4_reject", "zero_device_public_key", "replayed_p4_data"),
-            ROWS.filter { it.source == CONTRACT }.map { it.id })
-        val named = ROWS.flatMap { it.tests }.toSet() + T_META + T_X1
-        val declared = javaClass.declaredMethods.filter { it.getAnnotation(Test::class.java) != null }.map { it.name }.toSet()
-        assertEquals("every test covers a vector", declared, named)
+        link.run(t, t + settle)
+        return link
     }
 
-    /**
-     * X2 `base.pipe` says the pipe vectors continue X1's MTU-247 session: X1 (verbatim, SHA-256 as in firmware-004.md)
-     * frames 1–6 are the existing golden transcript, the handshake vectors start with X1's CCCD value, HELLO and
-     * HELLO_ACK, the stream vectors' OPEN is X1 frame 7 and their OPEN_OK 1024 is X1 frame 8, `replayed_p4_data` is
-     * X1 frame 5 again, `tampered_confirm_ack` is X1 frame 4 with its last bit flipped and `zero_device_public_key`
-     * is X1 frame 2 with the key zeroed.
-     */
-    @Test
-    fun pipeVectorsContinueTheMtu247X1SessionWhichIsTheGolden() {
-        assertEquals(X1.SHA256, sha256(X1.raw))
-        val golden = mapOf(1 to "hello_hex", 2 to "hello_ack_hex", 3 to "confirm_hex", 4 to "confirm_ack_hex",
-            5 to "p4_to_phone_data_hex", 6 to "phone_to_p4_data_hex")
-        for ((i, name) in golden) assertEquals("X1 frame $i = golden $name", PipeFixture.string(name), X1.valueHex(i))
-        for (name in listOf("psk_hex", "phone_private_key_hex", "device_private_key_hex", "phone_nonce_hex", "device_nonce_hex",
-            "phone_to_p4_key_hex", "p4_to_phone_key_hex")) assertEquals(name, PipeFixture.string(name), X1.json.getString(name))
-        assertEquals(toHex(syntheticPsk), X1.json.getString("psk_hex"))
+    private fun synthetic(v: Vector): V2Link =
+        if (v.stage == "pipe_hello") scenario(V2Link(247, X1_247[4].t), v, start = 61) else scenario(pipeBase(), v)
 
-        for (id in listOf("wrong_passphrase", "console_domain", "tampered_confirm", "data_before_confirm", "peer_silent_after_hello_ack",
-            "hello_ack_completion_timeout", "disconnect_during_handshake")) {
-            for (i in 0..2) assertEquals("$id frame $i", X1.valueHex(i), X2.valueHex(id, i))
-            assertEquals("$id: the P4 wrote X1's HELLO_ACK", X1.valueHex(2), toHex(X2.sends(id)[0]))
-        }
-        for (i in 0..1) assertEquals("secure_expiry_local_stall frame $i", X1.valueHex(i), X2.valueHex("secure_expiry_local_stall", i))
-        for (id in listOf("zero_public_key", "low_order_public_key", "phone_sends_reject", "short_hello", "cccd_refused_0x11")) {
-            assertEquals("$id frame 0", X1.valueHex(0), X2.valueHex(id, 0))
-        }
-        for (id in listOf("open_ok_window_4097", "open_ok_window_4096", "credit_beyond_sent_plus_4096", "credit_repeat_tolerated",
-            "receive_window_overflow", "open_err_vpn", "late_close_for_ended_stream")) {
-            assertEquals("$id OPEN = X1 frame 7", X1.valueHex(7), X2.valueHex(id, 0))
-        }
-        for (id in listOf("credit_beyond_sent_plus_4096", "credit_repeat_tolerated", "receive_window_overflow")) {
-            assertEquals("$id OPEN_OK 1024 = X1 frame 8", X1.valueHex(8), X2.valueHex(id, 1))
-        }
-        assertEquals(X1.valueHex(5), X2.valueHex("replayed_p4_data", 0))
-        assertEquals(listOf(18 to 1), diff(X1.value(4), X2.value("tampered_confirm_ack", 0)))
-        val zeroed = X1.value(2).also { it.fill(0, 1, 33) }
-        assertEquals(toHex(zeroed), X2.valueHex("zero_device_public_key", 0))
-    }
-
-    // ---- (a) The four contract vectors: Android must reject these P4 bytes ------------------------
-
-    /**
-     * `tampered_confirm_ack` (R14): after X1's HELLO and CONFIRM, the production CONFIRM_ACK with its last tag bit
-     * flipped ends the session as AUTH (BAD_PROTOCOL; the kind PipeRuntime charges, the charge not exercised here),
-     * unauthenticated and not ready, with nothing sent after CONFIRM (no REJECT) and the link disconnected once.
-     */
-    @Test
-    fun contractTamperedConfirmAckEndsAuthWithNoRejectAndADisconnect() {
-        val r = rig()
-        admit(r)
-        writeAndAwait(r, X1.value(2), 2)
-        assertEquals(X1.valueHex(3), toHex(r.link.sent[1].value))
-        r.write(X2.value("tampered_confirm_ack", 0))
-        val end = assertEnded(r, PipeEnd(r.token, PipeEndKind.AUTH, PipeError.BAD_PROTOCOL, unsettled = false, authenticated = false, ready = false), values = 2, disconnects = 1)
-        assertEquals(PipeEndKind.AUTH, end.end.kind)
-        assertFalse("never reached secure", r.stages.any { it.first == r.token && it.second == "secure" })
-    }
-
-    /**
-     * `p4_reject` (R14: REJECT counts during the handshake): REJECT 05 02 while Android awaits HELLO_ACK, and again
-     * while it awaits CONFIRM_ACK, ends the session as AUTH (NOT_AUTHORIZED) with nothing more sent and one disconnect.
-     */
-    @Test
-    fun contractP4RejectInEitherHandshakePhaseEndsAuthWithNoFurtherValue() {
-        val reject = X2.value("p4_reject", 0)
-        assertEquals("0502", toHex(reject))
-        val expectedEnd = { r: SecureRig -> PipeEnd(r.token, PipeEndKind.AUTH, PipeError.NOT_AUTHORIZED, unsettled = false, authenticated = false, ready = false) }
-
-        val afterHello = rig()
-        admit(afterHello)
-        afterHello.write(reject)
-        assertEnded(afterHello, expectedEnd(afterHello), values = 1, disconnects = 1)
-
-        val afterConfirm = rig()
-        admit(afterConfirm)
-        writeAndAwait(afterConfirm, X1.value(2), 2)
-        afterConfirm.write(reject)
-        assertEnded(afterConfirm, expectedEnd(afterConfirm), values = 2, disconnects = 1)
-    }
-
-    /**
-     * `zero_device_public_key` (R4): a HELLO_ACK whose X25519 result is all zero ends the session as AUTH
-     * (BAD_PROTOCOL) at once: Android sends no CONFIRM, no REJECT, and disconnects once.
-     */
-    @Test
-    fun contractZeroDevicePublicKeyEndsAuthBeforeAnyConfirm() {
-        val r = rig()
-        admit(r)
-        r.write(X2.value("zero_device_public_key", 0))
-        assertEnded(r, PipeEnd(r.token, PipeEndKind.AUTH, PipeError.BAD_PROTOCOL, unsettled = false, authenticated = false, ready = false), values = 1, disconnects = 1)
-    }
-
-    /**
-     * `replayed_p4_data` (R6 strict increase, R14): after X1's session reached READY (frames 0–6), the P4's counter-1
-     * DATA (its pipe HELLO) delivered again ends the session as AUTH (BAD_PROTOCOL), authenticated and ready, with
-     * no encrypted RESET (R7: a crypto failure is silent), nothing more sent and one disconnect.
-     */
-    @Test
-    fun contractReplayedP4DataAfterReadyEndsAuthWithNoReset() {
-        val r = rig()
-        x1Prefix(r)
-        r.write(X2.value("replayed_p4_data", 0))
-        assertEnded(r, PipeEnd(r.token, PipeEndKind.AUTH, PipeError.BAD_PROTOCOL, unsettled = false, authenticated = true, ready = true), values = 3, disconnects = 1)
-        assertPipeValuesWellFormed(r, emptySet())
-    }
-
-    /**
-     * The four contract vectors at the [PipeSecureChannel] level: `tampered_confirm_ack` and
-     * `zero_device_public_key` → Rx.Invalid, `p4_reject` → Rx.Rejected(2) in both handshake phases,
-     * `replayed_p4_data` → Rx.Invalid; each leaves the channel FAILED with Failure.AUTH, refusing to seal and
-     * refusing the genuine next X1 value.
-     */
-    @Test
-    fun contractVectorsFailThePipeSecureChannelForGood() {
-        awaitingConfirmAck().let { ch ->
-            assertSame(Rx.Invalid, ch.receive(X2.value("tampered_confirm_ack", 0)))
-            assertFailedForGood(ch, Failure.AUTH, X1.value(4))
-        }
-        for ((ch, next) in listOf(awaitingHelloAck() to X1.value(2), awaitingConfirmAck() to X1.value(4))) {
-            val rx = ch.receive(X2.value("p4_reject", 0))
-            assertTrue("Rejected, got $rx", rx is Rx.Rejected)
-            assertEquals(2, (rx as Rx.Rejected).reason)
-            assertFailedForGood(ch, Failure.AUTH, next)
-        }
-        awaitingHelloAck().let { ch ->
-            assertSame(Rx.Invalid, ch.receive(X2.value("zero_device_public_key", 0)))
-            assertFailedForGood(ch, Failure.AUTH, X1.value(2))
-        }
-        afterX1Prefix().let { ch ->
-            assertSame(Rx.Invalid, ch.receive(X2.value("replayed_p4_data", 0)))
-            assertFailedForGood(ch, Failure.AUTH, X1.value(7))
+    private fun assertSent(link: V2Link, expected: List<FxFrame>, id: String) {
+        assertTrue("$id: sent ${link.sent.size} < ${expected.size}", link.sent.size >= expected.size)
+        for ((mine, theirs) in link.sent.zip(expected)) {
+            assertEquals("$id frame ${theirs.i} inner", toHex(theirs.inner!!), toHex(mine.inner))
+            assertEquals("$id frame ${theirs.i} value", toHex(theirs.value), toHex(mine.value))
         }
     }
 
-    // ---- (b) Handshake p4_production vectors -----------------------------------------------------
+    private fun ops(link: V2Link, from: Int = 0) = link.sent.drop(from).map { Triple(it.frame.op, it.frame.id, toHex(it.frame.body)) }
 
-    /**
-     * Android's reaction to the P4 bytes (`p4_sends_hex`) of the eight vectors the P4 ends with REJECT 05 02: Android
-     * sends X1's HELLO, answers the P4's HELLO_ACK (where there is one) with its own CONFIRM (X1's, or for
-     * `wrong_passphrase` with Android holding that passphrase, exactly the vector's), so the values Android has sent
-     * when the REJECT arrives are exactly HELLO (types `01`) or HELLO and CONFIRM (`01 03`), and the REJECT then ends
-     * the session as AUTH (NOT_AUTHORIZED) with nothing more sent and one disconnect.
-     *
-     * Where the vector's offending value sits in Android's slot, the test states how the two differ, each in a form
-     * that fails if Android sent the vector's value: the zero and order-8 keys differ from Android's HELLO only in
-     * the key bytes 1–32 (same type, length and nonce); `short_hello` is Android's HELLO minus its last byte;
-     * `phone_sends_reject` is a type-05 value where Android's is type 01; `tampered_confirm` differs from Android's
-     * CONFIRM in exactly bit 0 of byte 18; `console_domain` is a CONFIRM of the same type and length with different
-     * bytes; `data_before_confirm`'s frame 3 is a type-10 DATA value where Android's is its type-03 CONFIRM, and no
-     * Android value in the run is type 10.
-     */
-    @Test
-    fun theP4RejectThatEndsEachHandshakeVectorEndsTheAndroidSessionAsAuth() {
-        val afterHello = listOf("zero_public_key", "low_order_public_key", "phone_sends_reject", "short_hello")
-        val afterConfirm = listOf("wrong_passphrase", "console_domain", "tampered_confirm", "data_before_confirm")
-        val type = { v: ByteArray -> v[0].toInt() and 0xff }
-        for (id in afterHello + afterConfirm) {
-            val sends = X2.sends(id)
-            assertEquals("$id ends in REJECT 05 02", "0502", toHex(sends.last()))
-            assertEquals("$id: P4 values", if (id in afterHello) 1 else 2, sends.size)
-            val r = rig(psk = if (id == "wrong_passphrase") wrongPsk else X1.psk)
-            admit(r)
-            if (id in afterHello) {
-                val hello = r.link.sent[0].value
-                val vector = X2.value(id, 1)
-                when (id) {
-                    "zero_public_key", "low_order_public_key" -> {
-                        assertEquals("$id frame 1 kind", "secure_hello", X2.frames(id)[1].getString("kind"))
-                        val differing = diff(hello, vector).map { it.first }
-                        assertTrue("$id: Android's key differs from the vector's", differing.isNotEmpty())
-                        assertTrue("$id: only key bytes 1..32 differ, got $differing", differing.all { it in 1..32 })
-                    }
-                    "short_hello" -> {
-                        assertEquals("$id frame 1 kind", "secure_hello", X2.frames(id)[1].getString("kind"))
-                        assertEquals("$id: Android's HELLO", 49, hello.size)
-                        assertEquals("$id: the vector", 48, vector.size)
-                        assertEquals("$id: the vector is Android's HELLO minus its last byte", toHex(hello.copyOf(48)), toHex(vector))
-                    }
-                    "phone_sends_reject" -> {
-                        assertEquals("$id frame 1 kind", "secure_reject", X2.frames(id)[1].getString("kind"))
-                        assertEquals("$id: the vector is a REJECT", 0x05, type(vector))
-                        assertEquals("$id: Android's first value is a HELLO", 0x01, type(hello))
-                    }
-                    else -> throw AssertionError("unclassified $id")
-                }
+    private fun endedFailed(s: PipeSession, error: PipeError = PipeError.BAD_PROTOCOL): Boolean =
+        s.state == PipeSession.State.FAILED && s.endKind == PipeSession.EndKind.FAILED && s.error == error
+
+    private fun differsOnlyAt(mine: ByteArray, theirs: ByteArray, positions: Set<Int>): Boolean =
+        mine.size == theirs.size && mine.indices.filter { mine[it] != theirs[it] }.toSet() == positions
+
+    private fun myPing(seq: Long, cookie: ByteArray = COOKIE) = rawFrame(Op.PING, 0, seq, F_BOTH, cookie)
+
+    private fun failureFrame(s: PipeSession): ByteArray? {
+        val out = ByteArray(32)
+        val n = s.failureFrame(out)
+        return if (n == 0) null else out.copyOf(n)
+    }
+
+    /** The outer DATA counter of a value (big endian, bytes 1..8). */
+    private fun counterOf(value: ByteArray): Long {
+        var c = 0L
+        for (k in 1..8) c = (c shl 8) or (value[k].toLong() and 0xff)
+        return c
+    }
+
+    private fun le32h(v: Long) = toHex(le32(v))
+    private fun le16h(v: Int) = toHex(le16(v))
+
+    private fun channel(psk: ByteArray = X1.hexOf("psk_hex"), key: ByteArray = X1.hexOf("phone_private_key_hex")) =
+        PipeSecureChannel(psk, FixedRandom(), key)
+
+    // ---- the checks ---------------------------------------------------------------------------
+
+    private var registered = false
+
+    private fun register() {
+        if (registered) return
+        registered = true
+        contract()
+        synthetics()
+        bytes()
+        never()
+        outer()
+    }
+
+    private fun contract() {
+        check(CONTRACT, "console_open_while_unwanted") { v ->
+            // The phone's LINK_STATE 0 crossed the P4's console OPEN: OPEN_ERR 16, then CLOSE_ACK for
+            // the CLOSE 4 that crossed the refusal (an ID the phone refused: reasons 0..5 accepted).
+            val (opened, state, close) = v.frames
+            val link = pipeBase()
+            link.session.setConsoleWanted(false)
+            link.session.setRelayOn(false)
+            link.run(91, state.t + 1)
+            assertSent(link, listOf(state), v.id)
+            assertTrue(link.p4(opened.value, state.t + 1))
+            assertTrue(link.p4(close.value, close.t))
+            link.run(close.t, close.t + 1500)
+            val out = ops(link, 1)
+            assertEquals(listOf(Triple(Op.OPEN_ERR, 1, le16h(16)), Triple(Op.CLOSE_ACK, 1, "")), out.take(2))
+            // A LINK_STATE with the current flags follows the 16, 1 s after the last one was queued.
+            assertEquals(Triple(Op.LINK_STATE, 0, le32h(0)), out[2])
+            assertEquals(91 + PipeWire.LINK_STATE_SPACING_MS, link.sent[3].t)
+            assertEquals(4, link.sent.size)
+            assertEquals(PipeSession.State.READY, link.session.state)
+            assertEquals(emptyList<Int>(), link.console.opens)
+        }
+        check(CONTRACT, "console_close_2_after_reset_1") { v ->
+            val link = scenario(pipeBase(), v, actions = mapOf(2 to { s, _ -> s.consoleReset(PipeError.BAD_PROTOCOL) }))
+            assertSent(link, v.phone, v.id) // OPEN_OK 4096, RESET 1
+            val ack = link.sent[2].frame
+            assertEquals(listOf(Op.CLOSE_ACK, 1, 3L, ""), listOf(ack.op, ack.id, ack.seq, toHex(ack.body)))
+            assertEquals(4L, counterOf(link.sent[2].value))
+            assertEquals(listOf(Triple(1, PipeSession.EndHow.LOCAL_RESET, 1)), link.console.endList())
+            assertEquals(PipeSession.State.READY, link.session.state)
+            assertEquals(3, link.sent.size)
+        }
+        check(CONTRACT, "relay_open_while_relay_off") { v ->
+            // Relay switched off just before the OPEN: the session refuses it by itself.
+            var link = scenario(pipeBase(), v, pre = mapOf(0 to { s, _ -> s.setRelayOn(false) }))
+            assertEquals(listOf(Triple(Op.OPEN_ERR, 1, le16h(16)), Triple(Op.LINK_STATE, 0, le32h(PipeWire.PHONE_CONSOLE_WANTED.toLong()))), ops(link))
+            assertEquals(emptyList<PipeTarget>(), link.admitted)
+            assertEquals(PipeSession.State.READY, link.session.state)
+            // Relay on but no destination: admission refuses with 16; the LINK_STATE still follows.
+            link = scenario(pipeBase(answer = { PipeError.SERVICE_OFF }), v)
+            assertEquals(listOf(Triple(Op.OPEN_ERR, 1, le16h(16)), Triple(Op.LINK_STATE, 0, le32h(3))), ops(link))
+            assertEquals(PipeSession.State.READY, link.session.state)
+        }
+        check(CONTRACT, "tampered_confirm_ack", "zero_device_public_key", "p4_reject") { v ->
+            // Outer handshake failures: the channel fails and no inner session ever starts.
+            val frames = X1_247
+            val phone = channel()
+            assertArrayEquals(frames[1].value, phone.hello())
+            if (v.id != "zero_device_public_key") {
+                val r = phone.receive(frames[2].value)
+                assertTrue(r is PipeSecureChannel.Rx.Reply && r.value.contentEquals(frames[3].value))
             }
-            for (value in sends.dropLast(1)) {
-                assertEquals("$id: HELLO_ACK", X1.valueHex(2), toHex(value))
-                writeAndAwait(r, value, 2)
-                val confirm = r.link.sent[1].value
-                val vector = X2.value(id, 3)
-                when (id) {
-                    "wrong_passphrase" -> assertEquals("$id CONFIRM", toHex(vector), toHex(confirm))
-                    "console_domain" -> {
-                        assertEquals("$id CONFIRM", X1.valueHex(3), toHex(confirm))
-                        assertEquals("$id frame 3 kind", "secure_confirm", X2.frames(id)[3].getString("kind"))
-                        assertEquals("$id: same type", type(confirm), type(vector))
-                        assertEquals("$id: same length", confirm.size, vector.size)
-                        assertNotEquals("$id: Android's CONFIRM is not the vector's", toHex(vector), toHex(confirm))
-                    }
-                    "tampered_confirm" -> {
-                        assertEquals("$id CONFIRM", X1.valueHex(3), toHex(confirm))
-                        assertEquals("$id frame 3 kind", "secure_confirm", X2.frames(id)[3].getString("kind"))
-                        assertEquals("$id: one bit apart", listOf(18 to 1), diff(confirm, vector))
-                    }
-                    "data_before_confirm" -> {
-                        assertEquals("$id CONFIRM", X1.valueHex(3), toHex(confirm))
-                        assertEquals("$id frame 3 kind", "data", X2.frames(id)[3].getString("kind"))
-                        assertEquals("$id: the vector's frame 3 is secure DATA", 0x10, type(vector))
-                        assertEquals("$id: Android's value in that slot is a CONFIRM", 0x03, type(confirm))
-                    }
-                    else -> throw AssertionError("unclassified $id")
-                }
+            val rx = phone.receive(v.frames[0].value)
+            if (v.id == "p4_reject") assertTrue(rx is PipeSecureChannel.Rx.Rejected) else assertEquals(PipeSecureChannel.Rx.Invalid, rx)
+            assertEquals(PipeSecureChannel.State.FAILED, phone.state)
+            assertEquals(PipeSecureChannel.Failure.AUTH, phone.failure)
+        }
+        check(CONTRACT, "p4_reject_version", "hello_ack_version_2") { v ->
+            // The outer channel's version (REJECT 05 04 01, or a HELLO_ACK naming version 2): the
+            // channel fails as VERSION, never AUTH, no inner session starts and no cooldown applies.
+            assertFalse(v.o.getBoolean("android_auth_cooldown"))
+            val phone = channel()
+            assertArrayEquals(X1_247[1].value, phone.hello())
+            val rx = phone.receive(v.frames[0].value)
+            if (v.id == "p4_reject_version") {
+                assertTrue(rx is PipeSecureChannel.Rx.Rejected)
+                rx as PipeSecureChannel.Rx.Rejected
+                assertEquals(PipeSecureChannel.REJECT_VERSION, rx.reason)
+                assertEquals(PipeSecureChannel.CHANNEL_VERSION, rx.deviceVersion)
+            } else {
+                assertEquals(PipeSecureChannel.Rx.Version, rx)
             }
-            val before = r.link.sent.size
-            assertEquals("$id: Android's value types when the REJECT arrives",
-                if (id in afterHello) listOf(0x01) else listOf(0x01, 0x03), r.link.sent.map { type(it.value) })
-            r.write(sends.last())
-            assertEnded(r, PipeEnd(r.token, PipeEndKind.AUTH, PipeError.NOT_AUTHORIZED, unsettled = false, authenticated = false, ready = false), values = before, disconnects = 1)
-            assertTrue("$id: no secure DATA in the run", r.link.sent.none { type(it.value) == 0x10 })
+            assertEquals(PipeSecureChannel.State.FAILED, phone.state)
+            assertEquals(PipeSecureChannel.Failure.VERSION, phone.failure)
+            assertNull(phone.seal(byteArrayOf(1)))
+        }
+        check(CONTRACT, "replayed_p4_data") { v ->
+            val link = pipeBase()
+            assertEquals(PipeSecureChannel.Rx.Invalid, link.channel.receive(v.frames[0].value))
+            assertEquals(PipeSecureChannel.Failure.AUTH, link.channel.failure)
+            assertEquals(PipeSession.State.READY, link.session.state) // untouched: the engine disconnects on the channel failure
         }
     }
 
-    /**
-     * `wrong_passphrase`: the note names the passphrase. Taken through Android's entry rule and PBKDF2
-     * ([PipeSecret]), it gives a CONFIRM equal to the vector's frame 3 after X1's HELLO and HELLO_ACK, so the P4's
-     * verdict (REJECT, cooldown) is about bytes Android really sends with a wrong secret. The X1 passphrase gives
-     * X1's PSK through the same path.
-     */
-    @Test
-    fun aWrongPassphraseMakesAndroidSendExactlyTheVectorsConfirm() {
-        assertTrue(X2.frames("wrong_passphrase")[3].getString("note").endsWith(WRONG_PASSPHRASE))
-        assertEquals(X1.json.getString("psk_hex"), toHex(syntheticPsk))
-        assertNotEquals(toHex(syntheticPsk), toHex(wrongPsk))
-        val ch = awaitingHelloAck(wrongPsk)
-        assertEquals(X2.valueHex("wrong_passphrase", 3), toHex(reply(ch.receive(X2.value("wrong_passphrase", 2)))))
-    }
-
-    /**
-     * `console_domain`: the vector's CONFIRM is the console derivation (PBKDF2 and HKDF info "HW1-SC-v1", recomputed
-     * here with reference code). Android's pipe salt and HKDF info are "HW1-PIPE-v1", its PSK of the X1 passphrase
-     * is X1's, and even handed the console PSK the pipe channel's CONFIRM is not the vector's; with the pipe PSK it
-     * is X1's.
-     */
-    @Test
-    fun theConsoleDomainConfirmIsNothingThePipeChannelCanDerive() {
-        val passphrase = X1.json.getString("passphrase_utf8").toByteArray(Charsets.UTF_8)
-        val consolePsk = PKCS5S2ParametersGenerator(SHA256Digest()).run {
-            init(passphrase, ascii("HW1-SC-v1"), 100_000)
-            (generateDerivedMacParameters(256) as KeyParameter).key
+    private fun synthetics() {
+        check(SYNTHETIC, P4_HELLO_V1) { v ->
+            // A pre-1.0 P4's 12-byte HELLO (no capability word) under header byte 1: shorter than 16,
+            // so BAD_PROTOCOL before any HELLO_ACK (nothing sent, no failure frame).
+            assertTrue(v.o.getString("expected").startsWith("BAD_PROTOCOL"))
+            val link = synthetic(v)
+            assertEquals(emptyList<V2Link.Sent>(), link.sent)
+            assertTrue(endedFailed(link.session))
+            assertFalse(link.session.helloAckSent)
+            assertNull("no HELLO_ACK went out: nothing safe to send", failureFrame(link.session))
+            // Only another version byte gets the version signal: the v1-header RESET 2, byte for
+            // byte X2's version_reset_v1_header value.
+            val other = V2Link(247, X1_247[4].t)
+            val hello = WireFrame(v.frames[0].inner!!).bytes.copyOf().also { it[0] = 2 }
+            assertTrue(other.p4Inner(hello, 90))
+            other.run(90, 91)
+            assertEquals(listOf(toHex(PipeWire.versionReset())), other.sent.map { toHex(it.inner) })
+            assertEquals(toHex(vectors.getValue("version_reset_v1_header").frames[0].value), toHex(other.sent[0].value))
+            assertEquals(PipeSession.EndKind.VERSION, other.session.endKind)
+            assertEquals(PipeError.UNSUPPORTED_VERSION, other.session.error)
         }
-        val salt = X1.bytes("phone_nonce_hex") + X1.bytes("device_nonce_hex")
-        val keys = P4Crypto.hkdf(X1.bytes("shared_secret_hex") + consolePsk, salt, ascii("HW1-SC-v1"), 64)
-        val consoleConfirm = byteArrayOf(3) + P4Crypto.seal(keys.copyOf(32), P4Crypto.nonce(0, 0), ascii("ok"))
-        assertEquals("the vector is the console derivation", X2.valueHex("console_domain", 3), toHex(consoleConfirm))
-
-        assertEquals("HW1-PIPE-v1", PipeSecret.SALT)
-        assertEquals("HW1-PIPE-v1", PipeSecureChannel.LABEL)
-        assertEquals(X1.json.getString("psk_hex"), toHex(syntheticPsk))
-        assertNotEquals(toHex(consolePsk), toHex(syntheticPsk))
-        val withConsolePsk = reply(awaitingHelloAck(consolePsk).receive(X1.value(2)))
-        assertNotEquals(X2.valueHex("console_domain", 3), toHex(withConsolePsk))
-        assertEquals(X1.valueHex(3), toHex(reply(awaitingHelloAck().receive(X1.value(2)))))
-    }
-
-    /**
-     * `tampered_confirm` and `tampered_data_tag`: Android's values are deterministic for X1's entropy. Its CONFIRM is
-     * X1 frame 3 and its counter-2 PING (sequence 1, cookie 09080706) is `replayed_counter` frame 0; each tampered
-     * vector differs from Android's value in exactly bit 0 of the last tag byte.
-     */
-    @Test
-    fun tamperedVectorsDifferFromAndroidsOwnValuesInExactlyTheLastBit() {
-        val confirm = reply(awaitingHelloAck().receive(X2.value("tampered_confirm", 2)))
-        assertEquals(X1.valueHex(3), toHex(confirm))
-        assertEquals(listOf(18 to 1), diff(confirm, X2.value("tampered_confirm", 3)))
-
-        val ch = afterX1Prefix()
-        val ping = ch.seal(hex(X2.innerHex("replayed_counter", 0)))!!
-        assertEquals(X2.valueHex("replayed_counter", 0), toHex(ping))
-        assertEquals(listOf(ping.size - 1 to 1), diff(ping, X2.value("tampered_data_tag", 0)))
-    }
-
-    /**
-     * `zero_public_key` and `low_order_public_key`: Android's HELLO carries X25519(private key, 9) from the clamped
-     * scalar. The reference is [Rfc7748], the RFC 7748 §5 ladder written out in this file over BigInteger, so it
-     * shares no code with BouncyCastle (which both [PipeSecureChannel] and the kit's [P4Crypto] use); it is first
-     * checked against X1's own key material (both public keys in X1 frames 1 and 2, and the shared secret from either
-     * side), which the firmware tooling produced. Against that reference, for the fixture key, all-zero, all-0xff and
-     * 16 random keys, Android's public key is the ladder's, it is neither the zero key nor the vector's order-8 point,
-     * and the P4's shared secret with it (fixture device key) is never all zero, while the ladder gives the all-zero
-     * secret for both vector keys (they really are the zero and a low-order point). The vectors keep X1's phone nonce,
-     * so the key is their only difference.
-     */
-    @Test
-    fun androidsPublicKeyIsNeverZeroOrLowOrder() {
-        val phoneKey = X1.bytes("phone_private_key_hex")
-        val deviceKey = X1.bytes("device_private_key_hex")
-        val phonePub = X1.value(1).copyOfRange(1, 33)
-        val devicePub = X1.value(2).copyOfRange(1, 33)
-        assertEquals("ladder: X1 phone public key", toHex(phonePub), toHex(Rfc7748.publicKey(phoneKey)))
-        assertEquals("ladder: X1 device public key", toHex(devicePub), toHex(Rfc7748.publicKey(deviceKey)))
-        assertEquals("ladder: X1 shared secret (phone side)", X1.json.getString("shared_secret_hex"), toHex(Rfc7748.x25519(phoneKey, devicePub)))
-        assertEquals("ladder: X1 shared secret (device side)", X1.json.getString("shared_secret_hex"), toHex(Rfc7748.x25519(deviceKey, phonePub)))
-
-        val zero = X2.value("zero_public_key", 1)
-        val lowOrder = X2.value("low_order_public_key", 1)
-        assertEquals("00".repeat(32), toHex(zero.copyOfRange(1, 33)))
-        for (v in listOf(zero, lowOrder)) {
-            assertEquals(toHex(X1.value(1).copyOfRange(33, 49)), toHex(v.copyOfRange(33, 49)))
-            assertEquals("the vector key gives the all-zero secret", "00".repeat(32), toHex(Rfc7748.x25519(deviceKey, v.copyOfRange(1, 33))))
+        check(SYNTHETIC, "p4_hello_bad_flag_bit", "p4_hello_longer") { v ->
+            // An unknown ordinary flag bit, unknown caps bits and bytes after the caps are ignored.
+            val link = synthetic(v)
+            val s = link.session
+            assertEquals(listOf(Op.HELLO_ACK), link.sent.map { it.frame.op })
+            assertEquals(PipeSession.State.READY, s.state)
+            assertEquals(PipeWire.P4_CONSOLE_OFFERED, s.deviceFlags)
+            assertEquals(3L, s.caps)
+            if (v.id == "p4_hello_longer") assertEquals(0x83L, s.deviceCaps)
         }
-        val rng = SecureRandom()
-        val keys = listOf(phoneKey, ByteArray(32), bytes(32, 0xff)) + List(16) { ByteArray(32).also(rng::nextBytes) }
-        for (key in keys) {
-            val hello = channel(privateKey = key).hello()
-            val pub = hello.copyOfRange(1, 33)
-            assertEquals("Android's public key for ${toHex(key)}", toHex(Rfc7748.publicKey(key)), toHex(pub))
-            assertNotEquals(toHex(zero.copyOfRange(1, 33)), toHex(pub))
-            assertNotEquals(toHex(lowOrder.copyOfRange(1, 33)), toHex(pub))
-            assertNotEquals("the P4's X25519 with Android's key is nonzero", "00".repeat(32), toHex(Rfc7748.x25519(deviceKey, pub)))
+        check(SYNTHETIC, "p4_open_console_without_cap", "p4_open_relay_without_cap") { v ->
+            // An OPEN for a stream whose capability is not in the common word (the P4 announced relay
+            // only, or console only): OPEN_ERR 16, as for a service that is off; the session goes on.
+            val link = synthetic(v)
+            val s = link.session
+            assertEquals(listOf(Triple(Op.HELLO_ACK, 0, toHex(link.sent[0].frame.body)), Triple(Op.OPEN_ERR, 1, le16h(16))), ops(link).take(2))
+            assertEquals(PipeSession.State.READY, s.state)
+            assertEquals(if (v.id == "p4_open_console_without_cap") PipeWire.CAP_RELAY else PipeWire.CAP_CONSOLE, s.caps)
+            assertTrue(link.console.opens.isEmpty())
+            assertEquals(emptyList<PipeTarget>(), link.admitted)
         }
-    }
-
-    /**
-     * RFC 7748 §5 X25519 (decodeScalar25519 clamping, u masked to 255 bits, the constant-structure Montgomery ladder
-     * with a24 = 121665, inversion by z^(p−2)) over BigInteger: a test-only reference that shares no code with
-     * BouncyCastle. Not constant-time; used only on synthetic keys. A low-order u gives z = 0 and the all-zero output.
-     */
-    private object Rfc7748 {
-        private val P: BigInteger = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
-        private val A24: BigInteger = BigInteger.valueOf(121_665)
-        private val BASE: ByteArray = ByteArray(32).also { it[0] = 9 }
-
-        fun publicKey(k: ByteArray): ByteArray = x25519(k, BASE)
-
-        fun x25519(k: ByteArray, u: ByteArray): ByteArray {
-            require(k.size == 32 && u.size == 32)
-            val clamped = k.copyOf().also {
-                it[0] = (it[0].toInt() and 248).toByte()
-                it[31] = ((it[31].toInt() and 127) or 64).toByte()
+        check(SYNTHETIC, "p4_hello_must_understand_flag") { v ->
+            val link = synthetic(v)
+            assertTrue(link.sent.isEmpty() && endedFailed(link.session, PipeError.MUST_UNDERSTAND))
+            assertNull("no HELLO_ACK went out: nothing safe to send", failureFrame(link.session))
+        }
+        check(SYNTHETIC, "console_open_len_1", "fin_on_console_from_p4") { v ->
+            val link = synthetic(v)
+            val s = link.session
+            assertTrue("${s.endKind} ${s.error}", endedFailed(s))
+            assertEquals(toHex(rawFrame(Op.RESET, 0, s.txSequence, F_BOTH, le16(1))), toHex(failureFrame(s)!!))
+            if (v.id == "fin_on_console_from_p4") {
+                assertEquals(listOf(Op.OPEN_OK), link.sent.map { it.frame.op })
+                assertEquals(listOf(Triple(1, PipeSession.EndHow.SESSION, 1)), link.console.endList())
             }
-            val scalar = decode(clamped)
-            val x1 = decode(u.copyOf().also { it[31] = (it[31].toInt() and 127).toByte() }).mod(P)
-            var x2 = BigInteger.ONE
-            var z2 = BigInteger.ZERO
-            var x3 = x1
-            var z3 = BigInteger.ONE
-            var swap = false
-            for (t in 254 downTo 0) {
-                val bit = scalar.testBit(t)
-                if (swap != bit) {
-                    x2 = x3.also { x3 = x2 }
-                    z2 = z3.also { z3 = z2 }
-                }
-                swap = bit
-                val a = x2.add(z2).mod(P)
-                val aa = a.multiply(a).mod(P)
-                val b = x2.subtract(z2).mod(P)
-                val bb = b.multiply(b).mod(P)
-                val e = aa.subtract(bb).mod(P)
-                val c = x3.add(z3).mod(P)
-                val d = x3.subtract(z3).mod(P)
-                val da = d.multiply(a).mod(P)
-                val cb = c.multiply(b).mod(P)
-                x3 = da.add(cb).pow(2).mod(P)
-                z3 = x1.multiply(da.subtract(cb).pow(2)).mod(P)
-                x2 = aa.multiply(bb).mod(P)
-                z2 = e.multiply(aa.add(A24.multiply(e))).mod(P)
-            }
-            if (swap) {
-                x2 = x3.also { x3 = x2 }
-                z2 = z3.also { z3 = z2 }
-            }
-            return encode(x2.multiply(z2.modPow(P.subtract(BigInteger.valueOf(2)), P)).mod(P))
         }
-
-        private fun decode(le: ByteArray): BigInteger = BigInteger(1, le.reversedArray())
-
-        private fun encode(n: BigInteger): ByteArray {
-            val be = n.toByteArray().let { if (it.size > 32) it.copyOfRange(it.size - 32, it.size) else it }
-            return (ByteArray(32 - be.size) + be).reversedArray()
+        check(SYNTHETIC, "link_state_must_understand_from_p4", "p4_header_must_understand") { v ->
+            // A must-understand bit (flag byte 0xC0, header flags 0xF0): the failure frame is RESET 19.
+            val link = synthetic(v)
+            val s = link.session
+            assertTrue("${s.endKind} ${s.error}", endedFailed(s, PipeError.MUST_UNDERSTAND))
+            assertEquals(toHex(rawFrame(Op.RESET, 0, s.txSequence, F_BOTH, le16(19))), toHex(failureFrame(s)!!))
+        }
+        check(SYNTHETIC, "console_close_reason_6_from_p4", "relay_close_reason_2_from_p4") { v ->
+            // A CLOSE reason the phone does not know closes the stream with an error: CLOSE_ACK.
+            val link = synthetic(v)
+            val last = link.sent.last().frame
+            assertEquals(listOf(Op.CLOSE_ACK, 1), listOf(last.op, last.id))
+            assertEquals(PipeSession.State.READY, link.session.state)
+            if (v.id.startsWith("console")) {
+                assertEquals(listOf(Triple(1, PipeSession.EndHow.PEER_CLOSE, 6)), link.console.endList())
+            } else {
+                assertEquals(listOf(1 to "close:2"), link.relayEnds())
+                assertTrue(link.ends.single().byPeer)
+            }
+        }
+        check(SYNTHETIC, "link_state_bad_flag_bit_from_p4") { v ->
+            val link = synthetic(v)
+            assertTrue(link.sent.isEmpty())
+            assertEquals(PipeSession.State.READY, link.session.state)
+            assertEquals(1, link.session.deviceFlags)
+        }
+        check(SYNTHETIC, "p4_reset_19", "p4_reset_unknown_code_42") { v ->
+            // The P4's stream-0 RESET ends the session with its code, a known one or not.
+            val link = synthetic(v)
+            val s = link.session
+            assertEquals(PipeSession.EndKind.PEER_RESET, s.endKind)
+            if (v.id == "p4_reset_19") {
+                assertEquals(PipeError.MUST_UNDERSTAND, s.error)
+                assertEquals(19, s.errorCode)
+            } else {
+                assertEquals(PipeError.OTHER, s.error)
+                assertEquals(42, s.errorCode)
+            }
+            assertNull(failureFrame(s))
+        }
+        check(SYNTHETIC, "p4_unknown_op") { v ->
+            // An op the phone does not know: UNSUPPORTED {op, 0, stream}; the session continues. The
+            // sealed value is X2's phone_unsupported_answer phone value, byte for byte.
+            val link = synthetic(v)
+            assertEquals(listOf(Triple(Op.UNSUPPORTED, 0, "40000000")), ops(link))
+            assertEquals(toHex(vectors.getValue("phone_unsupported_answer").phone[0].value), toHex(link.sent[0].value))
+            assertEquals(PipeSession.State.READY, link.session.state)
+            assertEquals(1, link.session.unknownSkipped)
+        }
+        check(SYNTHETIC, "p4_header_reserved_ignored") { v ->
+            val link = synthetic(v)
+            assertEquals(listOf(Triple(Op.PONG, 0, le32h(7))), ops(link))
+            assertEquals(PipeSession.State.READY, link.session.state)
+        }
+        check(SYNTHETIC, "console_open_port_2") { v ->
+            val link = synthetic(v)
+            assertEquals(listOf(Triple(Op.OPEN_ERR, 1, le16h(17))), ops(link))
+            assertEquals(PipeSession.State.READY, link.session.state)
+            assertTrue(link.console.opens.isEmpty())
+        }
+        check(SYNTHETIC, "second_console_open") { v ->
+            val link = synthetic(v)
+            assertEquals(listOf(Triple(Op.OPEN_OK, 1, le32h(4096)), Triple(Op.OPEN_ERR, 2, le16h(9))), ops(link))
+            assertEquals(PipeSession.State.READY, link.session.state)
+            assertEquals(1, link.session.consoleId)
+            assertTrue(link.console.ends.isEmpty())
+        }
+        check(SYNTHETIC, "third_relay_open") { v ->
+            val link = synthetic(v)
+            assertEquals(listOf(Triple(Op.OPEN_ERR, 3, le16h(9))), ops(link))
+            assertEquals(2, link.admitted.size)
+            assertEquals(listOf(1, 2), link.session.streams.filter { it.live }.map { it.id })
+            assertEquals(PipeSession.State.READY, link.session.state)
         }
     }
 
-    /**
-     * `phone_sends_reject` and `short_hello` (and one HELLO per session for `secure_hello_after_ready`): Android's
-     * first value is always the 49-byte HELLO (X1 frame 1; `short_hello` is it minus its last byte), and a full X1
-     * session's values are HELLO, CONFIRM, then DATA only: never a REJECT, never a second HELLO.
-     */
-    @Test
-    fun androidsFirstValueIsTheFullHelloAndItNeverSendsReject() {
-        val hello = channel().hello()
-        assertEquals(PipeSecureChannel.HELLO_SIZE, hello.size)
-        assertEquals(49, hello.size)
-        assertEquals(X1.valueHex(1), toHex(hello))
-        assertEquals(toHex(hello.copyOf(48)), X2.valueHex("short_hello", 1))
-        assertEquals("0502", X2.valueHex("phone_sends_reject", 1))
-
-        val r = rig()
-        x1Prefix(r)
-        r.send(Op.PING, 0, hex("09080706"))
-        r.await("PONG") { it.op == Op.PONG }
-        r.awaitQuiet()
-        assertEquals(listOf(0x01, 0x03, 0x10, 0x10), r.link.sent.map { it.value[0].toInt() and 0xff })
-        assertPipeValuesWellFormed(r, emptySet())
-    }
-
-    /**
-     * `data_before_confirm`: [PipeSecureChannel.seal] returns null (state unchanged, no failure) in NEW,
-     * AWAIT_HELLO_ACK and AWAIT_CONFIRM_ACK, and the engine sends only HELLO and CONFIRM until CONFIRM_ACK verifies.
-     */
-    @Test
-    fun androidSealsNoDataBeforeConfirmAck() {
-        val inner = hex(X2.innerHex("replayed_counter", 0))
-        val ch = channel()
-        assertNull(ch.seal(inner))
-        assertEquals(State.NEW, ch.state)
-        ch.hello()
-        assertNull(ch.seal(inner))
-        assertEquals(State.AWAIT_HELLO_ACK, ch.state)
-        reply(ch.receive(X1.value(2)))
-        assertNull(ch.seal(inner))
-        assertEquals(State.AWAIT_CONFIRM_ACK, ch.state)
-        assertNull(ch.failure)
-
-        val r = rig()
-        admit(r)
-        writeAndAwait(r, X1.value(2), 2)
-        r.settle(300)
-        assertEquals(listOf(0x01, 0x03), r.link.sent.map { it.value[0].toInt() and 0xff })
-        assertEquals("handshake", r.engine.currentStats.stage)
-    }
-
-    /**
-     * `peer_silent_after_hello_ack` (the P4 charges because the phone owed CONFIRM): Android owes nothing for long —
-     * its CONFIRM to the P4's HELLO_ACK is submitted well inside the 1 s local-stall bound. If no CONFIRM_ACK then
-     * arrives, Android's own 4.5 s expiry from its CCCD answer is a peer expiry (A-5): AUTH (DEADLINE), no REJECT,
-     * one disconnect, before the P4's 5 s.
-     */
-    @Test
-    fun androidAnswersHelloAckAtOnceAndAMissingConfirmAckIsAPeerExpiry() {
-        val r = rig()
-        admit(r)
-        val at = System.nanoTime()
-        writeAndAwait(r, X2.sends("peer_silent_after_hello_ack").single(), 2)
-        assertEquals(X1.valueHex(3), toHex(r.link.sent[1].value))
-        val delay = ms(at, r.link.sent[1].atNanos)
-        assertTrue("CONFIRM $delay ms after HELLO_ACK", delay < PipeEngine.STALL_MS)
-        val end = assertEnded(r, PipeEnd(r.token, PipeEndKind.AUTH, PipeError.DEADLINE, unsettled = false, authenticated = false, ready = false), values = 2, disconnects = 1)
-        val after = ms(r.conn.subscribedAtNanos, end.atNanos)
-        assertTrue("expiry $after ms after the CCCD answer", after >= PipeEngine.HANDSHAKE_MS - 10 && after < 4_950.0)
-    }
-
-    /**
-     * `secure_expiry_local_stall` (the P4 could not submit HELLO_ACK and charges nothing): on Android the HELLO went
-     * out and completed and no HELLO_ACK ever arrives, so Android owed nothing and its 4.5 s expiry ends as a peer
-     * expiry: AUTH (DEADLINE, the charged kind), no REJECT, one disconnect, before the P4's 5 s cap.
-     */
-    @Test
-    fun aHelloAckThatNeverArrivesIsAPeerExpiryOnAndroid() {
-        assertTrue(X2.sends("secure_expiry_local_stall").isEmpty())
-        val r = rig()
-        admit(r)
-        val end = assertEnded(r, PipeEnd(r.token, PipeEndKind.AUTH, PipeError.DEADLINE, unsettled = false, authenticated = false, ready = false), values = 1, disconnects = 1)
-        val after = ms(r.conn.subscribedAtNanos, end.atNanos)
-        assertTrue("expiry $after ms after the CCCD answer", after >= PipeEngine.HANDSHAKE_MS - 10 && after < 4_950.0)
-    }
-
-    /**
-     * `hello_ack_completion_timeout` (the P4 tears down when its HELLO_ACK write never completes): Android sees the
-     * link go before any HELLO_ACK: TRANSPORT (CANCELLED), no cooldown, nothing more sent, no disconnect of its own.
-     */
-    @Test
-    fun linkLossBeforeHelloAckIsTransport() {
-        val r = rig()
-        admit(r)
-        r.engine.linkLost(r.token)
-        assertEnded(r, PipeEnd(r.token, PipeEndKind.TRANSPORT, PipeError.CANCELLED, unsettled = false, authenticated = false, ready = false), values = 1, disconnects = 0)
-    }
-
-    /**
-     * `disconnect_during_handshake`: the P4's HELLO_ACK (`p4_sends_hex`) gets X1's CONFIRM, then the link drops:
-     * TRANSPORT (CANCELLED), no cooldown, nothing more sent.
-     */
-    @Test
-    fun linkLossAfterConfirmIsTransport() {
-        val r = rig()
-        admit(r)
-        writeAndAwait(r, X2.sends("disconnect_during_handshake").single(), 2)
-        assertEquals(X1.valueHex(3), toHex(r.link.sent[1].value))
-        r.engine.linkLost(r.token)
-        assertEnded(r, PipeEnd(r.token, PipeEndKind.TRANSPORT, PipeError.CANCELLED, unsettled = false, authenticated = false, ready = false), values = 2, disconnects = 0)
-    }
-
-    /**
-     * `mtu_63` (the P4 never writes the CCCD below 64): Android's own check agrees. A CCCD enable (X1's 01 00) at MTU
-     * 63 gets 0x0d and admits nothing, at 64 it admits; P = 0 at 63 and 36 at 64; PipeEngine.begin refuses MTU 63
-     * (nothing sent) and accepts 64.
-     */
-    @Test
-    fun anMtuBelow64IsRefusedBeforeAnySession() {
-        assertEquals(0, X2.frames("mtu_63").size)
-        val enable = X1.value(0)
-        assertEquals(Decision(PipeAttPolicy.ATT_INVALID_ATTRIBUTE_LENGTH, Action.NONE), cccd(enable, mtu = 63))
-        assertEquals(Decision(PipeAttPolicy.ATT_SUCCESS, Action.ADMIT), cccd(enable, mtu = 64))
-        assertEquals(0, PipeWire.frameLimit(63))
-        assertEquals(36, PipeWire.frameLimit(64))
-        val r = rig()
-        assertFalse(r.begin(mtu = 63))
-        assertFalse(r.engine.active)
-        r.subscribe()
-        Thread.sleep(150)
-        assertTrue(r.link.sent.isEmpty())
-        assertTrue(r.begin(mtu = 64))
-        assertTrue(r.engine.active)
-    }
-
-    /**
-     * `cccd_refused_0x11` (the P4 tears down without cooldown when its enable gets 0x11): Android answers 0x11 and
-     * admits nothing for another admitted device, a running cooldown and a not-ready pipe; an engine that already has
-     * a session refuses begin() (the GATT server then answers 0x11) and the refused link receives nothing while the
-     * first session carries on.
-     */
-    @Test
-    fun everyAndroid0x11CccdAnswerStartsNothing() {
-        val enable = X2.value("cccd_refused_0x11", 0)
-        assertEquals("0100", toHex(enable))
-        val refused = Decision(PipeAttPolicy.ATT_INSUFFICIENT_RESOURCES, Action.NONE)
-        assertEquals(0x11, PipeAttPolicy.ATT_INSUFFICIENT_RESOURCES)
-        assertEquals(refused, cccd(enable, otherAdmitted = true))
-        assertEquals(refused, cccd(enable, coolingDown = true))
-        assertEquals(refused, cccd(enable, ready = false))
-        assertEquals(Decision(PipeAttPolicy.ATT_SUCCESS, Action.ADMIT), cccd(enable))
-
-        val r = rig()
-        admit(r)
-        val second = FakeLink(r.clock)
-        assertFalse(r.engine.begin(second, 247, X1.psk, 0x7777L))
-        r.engine.subscribed(0x7777L)
-        Thread.sleep(150)
-        assertTrue(second.sent.isEmpty())
-        assertTrue(second.disconnects.isEmpty())
-        assertEquals(1, r.link.sent.size)
-        assertEquals("handshake", r.engine.currentStats.stage)
-        assertTrue(r.ends.isEmpty())
-    }
-
-    // ---- (b) Pipe p4_production vectors ----------------------------------------------------------
-
-    /**
-     * Encoder parity: every phone → P4 DATA value in X2 that has a decoded inner frame is exactly what Android's
-     * [PipeSecureChannel.seal] produces for that inner frame at that counter (after X1's prefix), so each P4 verdict
-     * is about bytes Android's crypto layer would emit; what Android must never emit is then a matter of the inner
-     * frame or the counter, asserted elsewhere. The JSON `counter` equals the wire counter. Only counter 2^64−1
-     * (`counter_max_once` frames 0 and 2) cannot be reproduced: seal() refuses it (EXHAUSTED).
-     */
-    @Test
-    fun androidsEncoderReproducesEveryPhoneDataValueBelowTheCounterLimit() {
-        val reproduced = ArrayList<String>()
-        val refused = ArrayList<String>()
-        for (v in X2.vectors) {
-            for (f in framesOf(v)) {
-                if (f.getString("dir") != P2D || f.getString("kind") != "data" || !f.has("inner_hex")) continue
-                val key = "${v.getString("id")}/${f.getInt("i")}"
-                val value = hex(f.getString("value_hex"))
-                val counter = java.lang.Long.parseUnsignedLong(f.get("counter").toString())
-                assertEquals("$key counter", counter, counterOf(value))
-                val ch = afterX1Prefix()
-                ch.setCountersForTest(tx = counter, rx = 1)
-                val sealed = ch.seal(hex(f.getString("inner_hex")))
-                if (counter == -1L) {
-                    assertNull(key, sealed)
-                    assertEquals(key, Failure.EXHAUSTED, ch.failure)
-                    refused += key
+    private fun bytes() {
+        check(BYTES, "version_reset_v1_header") { v ->
+            // Android answers a HELLO under another inner version byte with the version signal.
+            val link = pipeBase(throughHelloAck = false)
+            val hello = X1_247[5].inner!!.copyOf().also { it[0] = 2 }
+            assertTrue(link.p4Inner(hello, 90))
+            link.run(90, 91)
+            assertSent(link, v.phone, v.id)
+            assertEquals(PipeSession.EndKind.VERSION, link.session.endKind)
+            assertEquals(PipeSession.State.FAILED, link.session.state)
+        }
+        check(BYTES, "hello_ack_v1_header") { v ->
+            // The session's own HELLO_ACK under the current header (version byte 1), accepted by the P4.
+            val link = helloLink()
+            link.run(90, 91)
+            assertSent(link, v.phone, v.id)
+            assertEquals("None", v.o.getString("p4_error"))
+        }
+        check(BYTES, "hello_ack_relay_off") { v ->
+            val link = helloLink(relayOn = false)
+            link.run(90, 91)
+            assertSent(link, v.phone, v.id)
+            assertEquals(PipeSession.State.READY, link.session.state)
+            assertEquals(PipeWire.PHONE_CONSOLE_WANTED, link.session.localFlags)
+        }
+        check(BYTES, "counter_gap_allowed", "counter_2_pow_63") { v ->
+            // The phone's PING (cookie from its random source) at the vector's outer counters; the
+            // P4's PONG clears it.
+            val link = pipeBase(random = cookies(COOKIE, COOKIE, COOKIE, COOKIE))
+            var rx = 1L
+            for (f in v.frames) {
+                if (!f.fromP4) {
+                    link.channel.setCountersForTest(counterOf(f.value), rx)
+                    assertTrue(link.session.ping(f.t))
+                    link.run(f.t, f.t + 1)
+                    assertEquals(toHex(f.inner!!), toHex(link.sent.last().inner))
+                    assertEquals(toHex(f.value), toHex(link.sent.last().value))
                 } else {
-                    assertEquals(key, toHex(value), toHex(sealed!!))
-                    reproduced += key
+                    assertTrue(link.session.pingOutstanding)
+                    assertTrue(link.p4(f.value, f.t))
+                    rx = counterOf(f.value)
+                    assertFalse(link.session.pingOutstanding)
+                }
+            }
+            assertEquals(PipeSession.State.READY, link.session.state)
+            assertEquals(v.phone.size, link.random.pings)
+        }
+        check(BYTES, "inner_version_1_after_ready") { v ->
+            // The session's own PING 1, byte for byte (inner and sealed value); the P4's PONG clears it.
+            val link = pipeBase(random = cookies(COOKIE))
+            assertTrue(link.session.ping(141))
+            link.run(141, 142)
+            assertSent(link, v.phone, v.id)
+            assertTrue(link.p4(v.p4.single().value, v.p4.single().t))
+            assertFalse(link.session.pingOutstanding)
+            assertEquals(PipeSession.State.READY, link.session.state)
+            assertTrue(v.o.getBoolean("session_continues"))
+            assertEquals("None", v.o.getString("p4_error"))
+        }
+        check(BYTES, "session_reset_paused", "version_reset_after_ready", "session_reset_19") { v ->
+            // endSession(code) with a legal code (18, 2, 19): the vector's stream-0 RESET exactly.
+            val frame = v.phone.single()
+            val code = PipeError.of(u16(frame.body, 0))!!
+            val link = pipeBase()
+            assertTrue(link.session.endSession(code))
+            link.run(91, 200)
+            assertSent(link, listOf(frame), v.id)
+            assertEquals(PipeSession.EndKind.LOCAL_RESET, link.session.endKind)
+            assertEquals(code, link.session.error)
+        }
+        check(BYTES, "phone_reset_stream_0") { v ->
+            // RESET 13 on stream 0 is the phone's failure frame after a DEADLINE failure (150 s silence).
+            val frame = v.phone.single()
+            val link = pipeBase()
+            link.session.tick(90 + PipeWire.SILENCE_MS)
+            assertTrue(endedFailed(link.session, PipeError.DEADLINE))
+            val reset = failureFrame(link.session)!!
+            assertEquals(toHex(frame.inner!!), toHex(reset))
+            assertEquals(toHex(frame.value), toHex(link.channel.seal(reset)!!))
+        }
+        check(BYTES, "link_state_relay_off") { v ->
+            val link = pipeBase()
+            link.session.setRelayOn(false)
+            link.run(141, 142)
+            assertSent(link, v.phone, v.id)
+        }
+        check(BYTES, "open_err_vpn", "late_close_for_ended_stream", "retired_close_reason_5", "retired_close_reason_6",
+            "control_queue_13", "control_queue_13_then_14", "open_err_19") { v ->
+            // Admission refuses (5: VPN, 7: connect failed, 19): the OPEN_ERR exactly. The phone never
+            // sends CLOSE on an ID it refused, so the vectors' later phone CLOSEs are not ours; the
+            // P4's CLOSE_ACKs for that retired ID are discarded and the session continues.
+            val code = PipeError.of(u16(v.phone[0].body, 0))!!
+            val link = scenario(pipeBase(answer = { code }), v)
+            assertSent(link, v.phone.take(1), v.id)
+            assertEquals(1, link.sent.size)
+            assertEquals(PipeSession.State.READY, link.session.state)
+            assertEquals(mapOf(code to 1), link.refused)
+            assertEquals(listOf(1 to "open_err:${code.code}"), link.relayEnds())
+        }
+        check(BYTES, "open_err_service_off_relay") { v ->
+            val link = scenario(pipeBase(), v, pre = mapOf(0 to { s, _ -> s.setRelayOn(false) }))
+            assertSent(link, v.phone, v.id)
+        }
+        check(BYTES, "open_err_service_off_console") { v ->
+            val link = scenario(pipeBase(), v, pre = mapOf(0 to { s, _ -> s.setConsoleWanted(false) }))
+            assertSent(link, v.phone, v.id)
+            assertEquals(Op.LINK_STATE, link.sent[1].frame.op)
+            assertEquals(PipeSession.State.READY, link.session.state)
+        }
+        check(BYTES, "console_open_ok_4096", "console_stream_reset_1") { v ->
+            val link = scenario(pipeBase(), v, actions = mapOf(2 to { s, _ -> s.consoleReset(PipeError.BAD_PROTOCOL) }))
+            assertSent(link, v.phone, v.id)
+            assertEquals(v.phone.size, link.sent.size)
+            assertEquals(PipeSession.State.READY, link.session.state)
+        }
+        check(BYTES, "open_err_unsupported_console") { v ->
+            // This vector's OPEN_ERR 17 is, byte for byte, the session's answer to a console OPEN on
+            // port 2 (X2's synthetic console_open_port_2) at the same point of the session.
+            var link = scenario(pipeBase(), vectors.getValue("console_open_port_2"))
+            assertSent(link, v.phone, v.id)
+            // The production OPEN (port 1, console wanted) is accepted instead.
+            link = scenario(pipeBase(), v)
+            assertEquals(Op.OPEN_OK, link.sent[0].frame.op)
+        }
+        check(BYTES, "console_close_reason_0", "console_close_reason_5") { v ->
+            // The phone's console CLOSE 0/5 exactly; the P4's CLOSE_ACK ends it; LINK_STATE follows.
+            val reason = u16(v.phone[1].body, 0)
+            val link = scenario(pipeBase(), v, actions = mapOf(2 to { s, _ -> s.consoleClose(reason) }))
+            assertSent(link, v.phone, v.id)
+            assertEquals(listOf(Triple(1, PipeSession.EndHow.LOCAL_CLOSE, reason)), link.console.endList())
+            assertEquals(listOf(Triple(Op.LINK_STATE, 0, le32h(3))), ops(link, 2))
+            assertEquals(PipeSession.State.READY, link.session.state)
+        }
+        check(BYTES, "phone_unsupported_answer") { v ->
+            // The phone's UNSUPPORTED is its answer to the P4's unknown op 0x40 (synthetic p4_unknown_op).
+            val link = synthetic(vectors.getValue("p4_unknown_op"))
+            assertSent(link, v.phone, v.id)
+            assertEquals(1, link.sent.size)
+        }
+        check(BYTES, "console_receive_window_4096") { v ->
+            // 4096 console bytes (the P4's whole OPEN window) in 207-byte DATA frames, exactly.
+            val data = v.phone.filter { it.op == "DATA" }.fold(ByteArray(0)) { a, f -> a + f.body }
+            assertEquals(4096, data.size)
+            val link = scenario(pipeBase(), v, actions = mapOf(2 to { s, _ -> assertTrue(s.consoleSend(data)) }))
+            assertSent(link, v.phone, v.id)
+            val console = link.session.streams.single { it.live }
+            assertEquals(v.phone.size, link.sent.size)
+            assertEquals(listOf(4096L, 4096L), listOf(console.sent, console.peerLimit))
+        }
+    }
+
+    private fun never() {
+        check(NEVER, "version_reset_v2_header", "version_reset_v1_code_3") { v ->
+            // The phone's version signal is always the v1-header RESET 2.
+            val positions = if (v.id == "version_reset_v2_header") setOf(0) else setOf(12)
+            assertTrue(differsOnlyAt(PipeWire.versionReset(), v.phone.single().inner!!, positions))
+        }
+        check(NEVER, "hello_reset_code_13", "hello_unanswered_disconnect", "hello_unanswered_disconnect_late",
+            "hello_unanswered_deadline", "link_state_before_ready") { _ ->
+            // Before HELLO_ACK the phone sends nothing but HELLO_ACK (or the version signal): no
+            // stream-0 RESET, no LINK_STATE; and it answers the HELLO in the same millisecond.
+            val link = V2Link(247, 60)
+            val s = link.session
+            s.setRelayOn(false)
+            assertFalse(s.endSession(PipeError.DEADLINE))
+            assertFalse(s.ping(70))
+            link.run(61, 90)
+            assertTrue(link.sent.isEmpty())
+            assertTrue(link.p4(X1_247[5].value, 90))
+            link.run(90, 91)
+            assertEquals(listOf(Op.HELLO_ACK), link.sent.map { it.frame.op })
+            assertEquals(90L, link.sent[0].t)
+            // A failure before HELLO_ACK (here the 3 s deadline) has no RESET to send.
+            val late = V2Link(247, 60)
+            late.run(61, 60 + PipeWire.HELLO_DEADLINE_MS + 1)
+            assertTrue(endedFailed(late.session, PipeError.DEADLINE))
+            assertNull(failureFrame(late.session))
+            assertTrue(late.sent.isEmpty())
+        }
+        check(NEVER, "hello_ack_v2_header", "hello_ack_max_streams_2", "hello_ack_bad_flag_bit", "hello_ack_must_understand_flag",
+            "hello_ack_caps_relay_only", "hello_ack_short_20", "hello_ack_longer") { v ->
+            // The vector's HELLO_ACK is the session's own with one field broken, cut or grown.
+            val link = helloLink()
+            link.run(90, 91)
+            val mine = link.sent[0].inner
+            val theirs = v.phone.single().inner!!
+            val field = mapOf(
+                "hello_ack_v2_header" to setOf(0), "hello_ack_max_streams_2" to setOf(12 + 16),
+                "hello_ack_bad_flag_bit" to setOf(12 + 17), "hello_ack_must_understand_flag" to setOf(12 + 17),
+                "hello_ack_caps_relay_only" to setOf(12 + 20, 12 + 21),
+            )
+            when (v.id) {
+                in field -> assertTrue(differsOnlyAt(mine, theirs, field.getValue(v.id)))
+                "hello_ack_short_20" -> {
+                    assertEquals(toHex(WireFrame(mine).body.copyOf(20)), toHex(WireFrame(theirs).body))
+                    assertEquals(PipeWire.HELLO_ACK_SIZE, WireFrame(mine).body.size)
+                }
+                else -> {
+                    assertEquals(toHex(WireFrame(mine).body), toHex(WireFrame(theirs).body.copyOf(24)))
+                    assertEquals(32, WireFrame(theirs).body.size)
+                }
+            }
+            for (relayOn in listOf(false, true)) for (wanted in listOf(false, true)) {
+                val other = helloLink(relayOn = relayOn, consoleWanted = wanted)
+                other.run(90, 91)
+                val body = other.sent[0].frame.body
+                assertEquals(PipeWire.HELLO_ACK_SIZE, body.size)
+                assertEquals(0, body[17].toInt() and PipeWire.PHONE_FLAG_MASK.inv())
+                assertEquals(0L, u32(body, 20) and PipeWire.CAP_KNOWN.inv())
+            }
+        }
+        check(NEVER, "inner_sequence_gap", "inner_version_2_after_ready", "inner_version_3", "session_reset_version_after_ready",
+            "frame_for_future_stream", "header_must_understand_bit", "header_reserved_bits_ignored", "ping_longer_body") { v ->
+            // After HELLO_ACK the phone's frames carry header byte 1, flags FIRST|LAST only, byte 11
+            // zero, a 4-byte PING, contiguous sequence numbers, for streams that exist; the version
+            // signal is never sent after READY.
+            val theirs = v.phone[0].inner!!
+            val link = pipeBase(random = cookies(COOKIE))
+            assertTrue(link.session.ping(141))
+            link.run(141, 400)
+            assertEquals(listOf(toHex(myPing(1))), link.sent.map { toHex(it.inner) })
+            when (v.id) {
+                "inner_sequence_gap" -> assertTrue(differsOnlyAt(myPing(1), theirs, setOf(4)))
+                "inner_version_2_after_ready", "inner_version_3" -> assertTrue(differsOnlyAt(myPing(1), theirs, setOf(0)))
+                "session_reset_version_after_ready" -> {
+                    assertTrue(differsOnlyAt(rawFrame(Op.RESET, 0, 1, F_BOTH, le16(2)), theirs, setOf(0)))
+                    // A P4 frame under another version byte after READY is a protocol failure
+                    // (RESET 1), never the version signal.
+                    val other = pipeBase()
+                    assertFalse(other.p4Inner(rawFrame(Op.PING, 0, 1, F_BOTH, COOKIE, version = 2), 141))
+                    assertTrue(endedFailed(other.session))
+                    other.run(141, 400)
+                    assertTrue(other.sent.isEmpty())
+                    assertEquals(toHex(rawFrame(Op.RESET, 0, other.session.txSequence, F_BOTH, le16(1))), toHex(failureFrame(other.session)!!))
+                }
+                "header_must_understand_bit" -> assertTrue(differsOnlyAt(myPing(1), theirs, setOf(10)))
+                "header_reserved_bits_ignored" -> assertTrue(differsOnlyAt(myPing(1), theirs, setOf(10, 11)))
+                "ping_longer_body" -> {
+                    assertEquals(Op.PING, WireFrame(theirs).op)
+                    assertEquals(listOf(8, 4), listOf(WireFrame(theirs).body.size, WireFrame(myPing(1)).body.size))
+                }
+                else -> {
+                    assertEquals(5, WireFrame(theirs).id)
+                    assertTrue(link.session.streams.none { it.live })
                 }
             }
         }
-        assertEquals(listOf("counter_max_once/0", "counter_max_once/2"), refused)
-        assertEquals(
-            listOf(
-                "counter_gap_allowed/0", "counter_gap_allowed/2", "counter_regression_after_gap/0", "counter_regression_after_gap/2",
-                "counter_regression_after_gap/4", "replayed_counter/0", "counter_2_pow_63/0", "inner_sequence_gap/0", "inner_version_2/0",
-                "frame_for_future_stream/0", "phone_reset_stream_0/0", "open_ok_window_4097/1", "open_ok_window_4096/1",
-                "credit_beyond_sent_plus_4096/1", "credit_beyond_sent_plus_4096/2", "credit_repeat_tolerated/1", "credit_repeat_tolerated/2",
-                "receive_window_overflow/1", "receive_window_overflow/2", "receive_window_overflow/3", "receive_window_overflow/4",
-                "receive_window_overflow/5", "receive_window_overflow/6", "open_err_vpn/1", "late_close_for_ended_stream/1",
-                "late_close_for_ended_stream/2",
-            ),
-            reproduced,
-        )
-    }
-
-    /**
-     * The P4's own DATA values in the pipe vectors (PONGs, the OPEN, a CLOSE_ACK; every `p4_sends_hex` entry of a pipe
-     * vector is one of them) open on Android's channel, after X1's prefix and at their counter, to exactly the
-     * vector's decoded inner frame.
-     */
-    @Test
-    fun androidOpensEveryP4DataValueInTheVectors() {
-        val opened = ArrayList<String>()
-        for (v in X2.vectors) {
-            val values = ArrayList<String>()
-            for (f in framesOf(v)) {
-                if (f.getString("dir") != D2P || f.getString("kind") != "data" || !f.has("inner_hex")) continue
-                val key = "${v.getString("id")}/${f.getInt("i")}"
-                val value = hex(f.getString("value_hex"))
-                val counter = f.getLong("counter")
-                assertEquals(key, counter, counterOf(value))
-                val ch = afterX1Prefix()
-                ch.setCountersForTest(tx = 2, rx = counter - 1)
-                assertEquals(key, f.getString("inner_hex"), toHex(data(ch.receive(value))))
-                values += toHex(value)
-                opened += key
+        check(NEVER, "session_reset_unknown_code_42", "session_reset_code_0", "open_err_unknown_code_42", "open_err_code_0",
+            "stream_reset_unknown_code_42", "console_close_reason_6") { v ->
+            // The phone sends only codes 1..19 and console CLOSE reasons 0..5: codes 0 and 42 have
+            // no PipeError (OTHER is refused by every local control), and CLOSE 6 is refused.
+            val link = if (v.p4.isNotEmpty()) scenario(pipeBase(acceptAtOnce = setOf(1)), v) else pipeBase()
+            val s = link.session
+            assertNull(PipeError.of(0))
+            assertNull(PipeError.of(42))
+            val calls = listOf<() -> Unit>(
+                { s.endSession(PipeError.OTHER) }, { s.resetStream(1, PipeError.OTHER) }, { s.consoleClose(6) },
+                { PhonePipe.console.close(6) },
+            )
+            for ((i, call) in calls.withIndex()) {
+                try {
+                    call()
+                    if (i != 1 || s.find(1)?.console == false) fail("${v.id}: call $i accepted a bad code")
+                } catch (expected: IllegalArgumentException) {
+                }
             }
-            if (v.getString("source") == PROD && v.getString("stage") == PIPE) {
-                for (s in X2.sends(v.getString("id"))) assertTrue("${v.getString("id")} sends a framed value", toHex(s) in values)
+            // A relay admission answering OTHER is refused too.
+            val answers = pipeBase(answer = { PipeError.OTHER })
+            try {
+                answers.p4(vectors.getValue("open_err_vpn").p4[0].value, 142)
+                fail("an admission answering OTHER was accepted")
+            } catch (expected: IllegalArgumentException) {
+            }
+            val code = u16(v.phone.last().body, 0)
+            assertTrue(code == 42 || code == 0 || code == 6)
+        }
+        check(NEVER, "stream_reset_19") { v ->
+            // RESET 19 on an open relay stream: what resetStream(1, 19) builds after its OPEN_OK
+            // (same op, stream and body; the phone's CREDIT may come first).
+            val theirs = WireFrame(v.phone.last().inner!!)
+            assertEquals(listOf(Op.RESET, 1, le16h(19)), listOf(theirs.op, theirs.id, toHex(theirs.body)))
+            val link = scenario(pipeBase(acceptAtOnce = setOf(1)), vectors.getValue("open_ok_window_4096"))
+            link.session.resetStream(1, PipeError.MUST_UNDERSTAND)
+            link.run(800, 900)
+            val last = link.sent.last().frame
+            assertEquals(listOf(Op.RESET, 1, le16h(19)), listOf(last.op, last.id, toHex(last.body)))
+        }
+        check(NEVER, "unknown_op_unsupported", "unknown_op_on_stream", "unknown_op_flood_coalesced") { v ->
+            // The phone builds only the ops it knows: every op these vectors send is outside them,
+            // and the P4 answered each with UNSUPPORTED on stream 0.
+            assertTrue(v.phone.isNotEmpty() && v.phone.all { PipeOp.of(WireFrame(it.inner!!).op) == null })
+            val answers = v.p4.map { WireFrame(it.inner!!) }
+            assertTrue(answers.isNotEmpty() && answers.all { it.op == Op.UNSUPPORTED && it.id == 0 })
+        }
+        check(NEVER, "link_state_bad_flag_bit", "link_state_upper_bytes", "link_state_nonzero_stream", "link_state_short_body",
+            "link_state_must_understand") { _ ->
+            // Every LINK_STATE the phone can send: stream 0, a 4-byte body, flag bits 0-1 only.
+            val link = pipeBase()
+            var t = 91L
+            for (flags in listOf(2, 0, 1, 3, 0, 3)) {
+                link.session.setRelayOn(flags and 1 != 0)
+                link.session.setConsoleWanted(flags and 2 != 0)
+                link.run(t, t + 1100)
+                t += 1100
+            }
+            val states = link.sent.map { it.frame }
+            assertEquals(listOf(2L, 0L, 1L, 3L, 0L, 3L), states.map { u32(it.body, 0) })
+            assertTrue(states.all { it.op == Op.LINK_STATE && it.id == 0 && it.body.size == 4 && it.flags == F_BOTH })
+        }
+        check(NEVER, "open_ok_window_4097", "open_ok_window_4096", "credit_beyond_sent_plus_4096", "credit_repeat_tolerated",
+            "receive_window_overflow", "relay_close_reason_2", "open_ok_longer_body") { vector ->
+            // A relay OPEN gets OPEN_OK 1024 and then CREDIT consumed + 4096 (X1's rule), never above,
+            // never repeated, never longer than 4 bytes; DATA never exceeds the P4's window; the
+            // phone never CLOSEs a relay. relay_close_reason_2's P4 CLOSE_ACK answers the vector's
+            // CLOSE, never one of ours, so it is not replayed.
+            val v = if (vector.id != "relay_close_reason_2") vector
+            else Vector(JSONObject(vector.o.toString()).also { o ->
+                val all = o.getJSONArray("frames")
+                val kept = org.json.JSONArray()
+                for (k in 0 until all.length()) if (all.getJSONObject(k).optString("op") != "CLOSE_ACK") kept.put(all.getJSONObject(k))
+                o.put("frames", kept)
+            })
+            val data = v.phone.filter { it.op == "DATA" }.fold(ByteArray(0)) { a, f -> a + f.body }
+            val actions = if (data.isNotEmpty()) mapOf(2 to { s: PipeSession, _: Long -> assertEquals(data.size, s.tcpRead(1, data, 0, data.size)); Unit }) else emptyMap()
+            val link = scenario(pipeBase(acceptAtOnce = setOf(1)), v, actions = actions)
+            val out = link.sent.map { it.frame }
+            assertEquals(listOf(Op.OPEN_OK.toLong(), PipeWire.INITIAL_LIMIT), listOf(out[0].op.toLong(), u32(out[0].body, 0)))
+            assertEquals(listOf(Op.CREDIT.toLong(), 4096L), listOf(out[1].op.toLong(), u32(out[1].body, 0)))
+            assertTrue(out.none { it.op == Op.CLOSE })
+            val credits = out.filter { it.op == Op.CREDIT }.map { u32(it.body, 0) }
+            assertEquals(credits.toSortedSet().toList(), credits)
+            if (data.isNotEmpty()) {
+                val sent = out.filter { it.op == Op.DATA }.fold(ByteArray(0)) { a, f -> a + f.body }
+                assertArrayEquals("the P4's OPEN window, not 1025", data.copyOf(PipeWire.INITIAL_LIMIT.toInt()), sent)
+                assertEquals(v.phone.drop(1).take(4).map { toHex(it.body) }, out.filter { it.op == Op.DATA }.take(4).map { toHex(it.body) })
+            }
+            if (v.id == "open_ok_window_4097") assertEquals(le32h(4097), toHex(v.phone[0].body))
+            if (v.id == "open_ok_longer_body") assertEquals(le32h(1024) + "01020304", toHex(v.phone[0].body))
+            assertTrue(out.filter { it.op == Op.OPEN_OK || it.op == Op.CREDIT }.all { it.body.size == 4 })
+            assertEquals(PipeSession.State.READY, link.session.state)
+        }
+        check(NEVER, "console_credit_overrun", "console_receive_overflow", "fin_on_console") { v ->
+            // The console's grant stays 4096 until bytes are consumed; consoleSend never exceeds the
+            // P4's window; there is no FIN on the console.
+            val link = scenario(pipeBase(), v)
+            val s = link.session
+            assertEquals(listOf(Op.OPEN_OK), link.sent.map { it.frame.op }) // no CREDIT without consumption
+            assertFalse(s.consoleSend(ByteArray(4097)))
+            assertTrue(s.consoleSend(ByteArray(4096)))
+            assertFalse(s.consoleSend(ByteArray(1)))
+            s.tcpEof(1) // a console ID: ignored
+            link.run(800, 1800)
+            val out = link.sent.drop(1).map { it.frame }
+            assertEquals(4096, out.filter { it.op == Op.DATA }.sumOf { it.body.size })
+            assertTrue(out.none { it.op == Op.FIN })
+        }
+        check(NEVER, "open_err_busy_console") { v ->
+            // 9 refuses only a second console: the first one (this vector's OPEN) gets OPEN_OK, and
+            // the session's own 9 (second_console_open) differs from this frame in stream ID and seq.
+            val link = scenario(pipeBase(), v)
+            assertEquals(listOf(Op.OPEN_OK), link.sent.map { it.frame.op })
+            val second = synthetic(vectors.getValue("second_console_open"))
+            assertTrue(differsOnlyAt(second.sent[1].inner, v.phone[0].inner!!, setOf(2, 4)))
+        }
+        check(NEVER, "ping_flood_coalesced_pong") { v ->
+            // One PING outstanding at a time (its frame is the vector's first, exactly); a PONG whose
+            // cookie is not the outstanding one fails the session.
+            val first = v.phone[0]
+            val link = pipeBase(random = cookies(first.body))
+            assertTrue(link.session.ping(141))
+            assertFalse(link.session.ping(142))
+            link.run(141, 142)
+            assertSent(link, listOf(first), v.id)
+            val pong = v.p4[0]
+            assertFalse(toHex(pong.body) == toHex(first.body))
+            assertFalse(link.p4(pong.value, 713))
+            assertTrue(endedFailed(link.session))
+        }
+    }
+
+    private fun outer() {
+        check(OUTER, "wrong_passphrase", "console_domain", "tampered_confirm") { v ->
+            // Under the right secret the phone's CONFIRM differs from the vector's: that one comes
+            // only from another secret (WrongPipe!456), the console's derivation (salt and HKDF
+            // label HW1-SC-v1, which the pipe never uses) or one flipped tag bit. The P4's REJECT
+            // then fails the channel for good.
+            val hello = v.frames[1].value
+            val ack = v.frames[2].value
+            val theirs = v.frames[3].value
+            val reject = v.frames[4].value
+            val mine = channel()
+            assertArrayEquals(hello, mine.hello())
+            val good = mine.receive(ack) as PipeSecureChannel.Rx.Reply
+            assertEquals(theirs.size, good.value.size)
+            assertFalse(good.value.contentEquals(theirs))
+            assertArrayEquals(X1_247[3].value, good.value)
+            when (v.id) {
+                "wrong_passphrase" -> {
+                    val wrong = PipeSecret.normalize("WrongPipe!456") as PipeSecret.Result.Ok
+                    val other = channel(psk = PipeSecret.derivePsk(wrong.bytes))
+                    assertArrayEquals(hello, other.hello())
+                    assertArrayEquals(theirs, (other.receive(ack) as PipeSecureChannel.Rx.Reply).value)
+                }
+                "console_domain" -> assertEquals("HW1-PIPE-v1", PipeSecret.SALT) // the pipe's only label
+                else -> {
+                    assertTrue(differsOnlyAt(good.value, theirs, setOf(theirs.size - 1)))
+                    assertEquals(1, (good.value.last().toInt() xor theirs.last().toInt()) and 0xff)
+                }
+            }
+            assertTrue(mine.receive(reject) is PipeSecureChannel.Rx.Rejected)
+            assertEquals(PipeSecureChannel.State.FAILED, mine.state)
+            assertNull(mine.seal(byteArrayOf(1)))
+        }
+        check(OUTER, "zero_public_key", "low_order_public_key", "short_hello") { v ->
+            // hello() is always 50 B: 01 ‖ 01 ‖ X25519(drawn key, base point) ‖ nonce, never a zero
+            // or small-order key (a clamped scalar times the prime-order base point), and runs once.
+            val theirs = v.frames[1].value
+            val phone = channel()
+            val mine = phone.hello()
+            assertEquals(50, mine.size)
+            assertEquals(listOf(1, 1), listOf(mine[0].toInt(), mine[1].toInt()))
+            assertTrue(mine.copyOfRange(2, 34).any { it.toInt() != 0 })
+            try {
+                phone.hello()
+                fail("a second HELLO")
+            } catch (expected: IllegalStateException) {
+            }
+            if (v.id == "short_hello") {
+                // One byte short of the 50-byte minimum: the P4's channel-version REJECT, no cooldown.
+                assertArrayEquals(mine.copyOf(49), theirs)
+                assertEquals("050401", toHex(v.frames[2].value))
+                assertFalse(v.o.getBoolean("auth_cooldown"))
+                assertEquals("Version", v.o.getString("p4_error"))
+            } else {
+                assertEquals(50, theirs.size)
+                assertArrayEquals(mine.copyOfRange(34, 50), theirs.copyOfRange(34, 50))
+                assertFalse(mine.copyOfRange(2, 34).contentEquals(theirs.copyOfRange(2, 34)))
+                // Their key is the zero point or of small order: X25519 with it is all zero.
+                assertNull(P4Crypto.sharedSecret(X1.hexOf("device_private_key_hex"), theirs.copyOfRange(2, 34)))
             }
         }
-        assertEquals(
-            listOf(
-                "counter_gap_allowed/1", "counter_gap_allowed/3", "counter_regression_after_gap/1", "counter_regression_after_gap/3",
-                "replayed_counter/1", "counter_2_pow_63/1", "counter_max_once/1", "open_ok_window_4097/0", "open_ok_window_4096/0",
-                "credit_beyond_sent_plus_4096/0", "credit_repeat_tolerated/0", "receive_window_overflow/0", "open_err_vpn/0",
-                "late_close_for_ended_stream/0", "late_close_for_ended_stream/3",
-            ),
-            opened,
-        )
-    }
-
-    /**
-     * `counter_gap_allowed`, `counter_regression_after_gap`, `replayed_counter`: after X1's prefix Android's send
-     * counter only rises by one (2, 3, 4, 5); sealing the same inner frame again gives the next counter and a new
-     * value, so Android never gaps, regresses or repeats (it also never resubmits a value, R10). The first is
-     * `replayed_counter` frame 0. Engine runs assert contiguous counters from 1 ([assertPipeValuesWellFormed]).
-     */
-    @Test
-    fun androidSendCountersRiseByOneAndNeverRepeat() {
-        val ch = afterX1Prefix()
-        val ping = hex(X2.innerHex("replayed_counter", 0))
-        val values = List(4) { ch.seal(ping)!! }
-        assertEquals(listOf(2L, 3L, 4L, 5L), values.map { counterOf(it) })
-        assertEquals(X2.valueHex("replayed_counter", 0), toHex(values[0]))
-        assertEquals(4, values.map { toHex(it) }.toSet().size)
-    }
-
-    /**
-     * The same counter rules on Android's receive side, with P4 values sealed by reference code under X1's P4 → phone
-     * key (the sealer reproduces `counter_gap_allowed` frame 1): counters 7 then 9 are accepted and 8 then fails; 2^63
-     * is accepted after counter 1 and a small counter then fails; 2^64−1 is accepted once and nothing follows it
-     * (A-6). Every failure is Rx.Invalid with Failure.AUTH.
-     */
-    @Test
-    fun androidReceiveCountersFollowTheVectorsRules() {
-        val key = X1.bytes("p4_to_phone_key_hex")
-        val pong = hex(X2.innerHex("counter_gap_allowed", 1))
-        fun p4Value(counter: Long) = ByteBuffer.allocate(9).put(0x10.toByte()).putLong(counter).array() + P4Crypto.seal(key, P4Crypto.nonce(1, counter), pong)
-        assertEquals(X2.valueHex("counter_gap_allowed", 1), toHex(p4Value(2)))
-
-        afterX1Prefix().let { ch ->
-            assertEquals(toHex(pong), toHex(data(ch.receive(p4Value(7)))))
-            assertEquals(toHex(pong), toHex(data(ch.receive(p4Value(9)))))
-            assertSame(Rx.Invalid, ch.receive(p4Value(8)))
-            assertEquals(Failure.AUTH, ch.failure)
+        check(OUTER, "hello_without_version", "hello_version_2", "hello_longer") { v ->
+            // The P4 reads the channel version first: a HELLO from before the version byte, or naming
+            // version 2, gets REJECT 05 04 01 (no cooldown, error Version); a longer HELLO is answered
+            // with an ordinary HELLO_ACK. The phone's own HELLO is never one of the refused forms, and
+            // its channel reads that REJECT as a version failure.
+            val mine = channel().hello()
+            val theirs = v.frames[1].value
+            val answer = v.frames[2].value
+            if (v.id == "hello_longer") {
+                assertArrayEquals(mine, theirs.copyOf(50))
+                assertEquals(58, theirs.size)
+                assertArrayEquals(X1_247[2].value, answer)
+                return@check
+            }
+            assertEquals("050401", toHex(answer))
+            assertFalse(v.o.getBoolean("auth_cooldown"))
+            assertEquals("Version", v.o.getString("p4_error"))
+            if (v.id == "hello_without_version") assertArrayEquals(mine.copyOf(1) + mine.copyOfRange(2, 50), theirs)
+            else assertArrayEquals(mine.copyOf(1) + byteArrayOf(2) + mine.copyOfRange(2, 50), theirs)
+            val phone = channel()
+            phone.hello()
+            assertTrue(phone.receive(answer) is PipeSecureChannel.Rx.Rejected)
+            assertEquals(PipeSecureChannel.Failure.VERSION, phone.failure)
         }
-        afterX1Prefix().let { ch ->
-            data(ch.receive(p4Value(Long.MIN_VALUE)))
-            assertSame(Rx.Invalid, ch.receive(p4Value(3)))
-            assertEquals(Failure.AUTH, ch.failure)
+        check(OUTER, "phone_sends_reject") { v ->
+            // No channel path emits a 05 value: HELLO is 01, the reply to HELLO_ACK is 03, then 10.
+            assertEquals("0502", toHex(v.frames[1].value))
+            val phone = channel()
+            val out = arrayListOf(phone.hello())
+            (phone.receive(X1_247[2].value) as? PipeSecureChannel.Rx.Reply)?.let { out += it.value }
+            assertEquals(PipeSecureChannel.Rx.Established, phone.receive(X1_247[4].value))
+            repeat(3) { out += phone.seal(byteArrayOf(1, 2, 3))!! }
+            assertEquals(setOf(1, 3, 0x10), out.map { it[0].toInt() }.toSet())
         }
-        afterX1Prefix().let { ch ->
-            data(ch.receive(p4Value(-1L)))
-            assertSame(Rx.Invalid, ch.receive(p4Value(-1L)))
-            assertEquals(Failure.AUTH, ch.failure)
+        check(OUTER, "data_before_confirm") { v ->
+            // seal() is null until ESTABLISHED, and the channel's reply to HELLO_ACK is its CONFIRM.
+            val theirs = v.frames[3].value
+            val phone = channel()
+            assertNull(phone.seal(byteArrayOf(1)))
+            phone.hello()
+            assertNull(phone.seal(byteArrayOf(1)))
+            val reply = phone.receive(v.frames[2].value) as PipeSecureChannel.Rx.Reply
+            assertNull(phone.seal(byteArrayOf(1)))
+            assertEquals(3, reply.value[0].toInt())
+            assertEquals(0x10, theirs[0].toInt())
+        }
+        check(OUTER, "peer_silent_after_hello_ack", "secure_expiry_local_stall", "hello_ack_completion_timeout",
+            "disconnect_during_handshake") { v ->
+            // The channel answers HELLO_ACK at once (the engine submits it within one 30 ms gap) and
+            // never retransmits: hello() runs once and nothing else is produced without a P4 value.
+            // The engine's own handshake cap is PipeEngine.HANDSHAKE_MS (covered by PipeEngineSecureTest).
+            val phone = channel()
+            assertArrayEquals(v.frames[1].value, phone.hello())
+            if (v.frames.size > 2) {
+                val reply = phone.receive(v.frames[2].value) as PipeSecureChannel.Rx.Reply
+                assertArrayEquals(X1_247[3].value, reply.value)
+            }
+            try {
+                phone.hello()
+                fail("a retransmitted HELLO")
+            } catch (expected: IllegalStateException) {
+            }
+            assertTrue(PipeEngine.NOTIFY_INTERVAL_MS + PipeEngine.TICK_MS < 1_000)
+        }
+        check(OUTER, "cccd_refused_0x11") { v ->
+            // A subscription Android cannot serve (a second central, the cooldown, nothing ready) is
+            // answered 0x11 and starts nothing.
+            assertEquals(listOf("cccd_enable"), v.frames.map { it.kind })
+            for ((other, cooling, ready) in listOf(Triple(true, false, true), Triple(false, true, true), Triple(false, false, false))) {
+                val d = PipeAttPolicy.cccdWrite(true, true, false, 0, byteArrayOf(1, 0), false, other, cooling, ready, 247)
+                assertEquals(PipeAttPolicy.ATT_INSUFFICIENT_RESOURCES, d.status)
+                assertEquals(PipeAttPolicy.Action.NONE, d.action)
+            }
+        }
+        check(OUTER, "mtu_63") { _ ->
+            // Below ATT MTU 64 there is no inner frame limit: no session can be built or admitted.
+            assertEquals(listOf(0, 36, 487), listOf(PipeWire.frameLimit(63), PipeWire.frameLimit(64), PipeWire.frameLimit(517)))
+            val s = PipeSession(PipeWire.frameLimit(63), 0, { null }, {})
+            assertEquals(PipeSession.State.FAILED, s.state)
+            val d = PipeAttPolicy.cccdWrite(true, true, false, 0, byteArrayOf(1, 0), false, false, false, true, 63)
+            assertEquals(PipeAttPolicy.Action.NONE, d.action)
+        }
+        check(OUTER, "service_changed_after_ready") { v ->
+            // GATT-level: the app's server never adds or removes its service while a link runs. That
+            // lives in PipeGattServer (Android only, review-covered); here the vector's shape.
+            assertEquals("Protocol", v.o.getString("p4_error"))
+            assertEquals("pipe", v.stage)
+            assertTrue(v.frames.isEmpty())
+        }
+        check(OUTER, "counter_regression_after_gap", "replayed_counter", "counter_max_once", "tampered_data_tag",
+            "plaintext_after_handshake", "secure_hello_after_ready", "truncated_data", "oversize_value") { v ->
+            // A broken outer layer around inner frames the session does build: every inner frame
+            // recorded is the session's own PING at that sequence.
+            for (f in v.phone) {
+                when {
+                    f.inner != null -> assertEquals(toHex(myPing(f.seq, f.body)), toHex(f.inner))
+                    f.kind == "plaintext_inner" -> assertEquals(toHex(myPing(1)), toHex(f.value))
+                }
+            }
+            if (v.id == "oversize_value") {
+                // The session never frames more than the negotiated value.
+                val link = pipeBase()
+                val opened = vectors.getValue("console_open_ok_4096").p4[0]
+                link.p4(opened.value, 142)
+                assertTrue(link.session.consoleSend(ByteArray(4096)))
+                link.run(142, 1200)
+                assertEquals(PipeWire.valueLimit(247), link.sent.maxOf { it.value.size })
+                assertEquals(PipeWire.valueLimit(247) + 1, v.phone[0].value.size)
+            }
         }
     }
 
-    /**
-     * `counter_max_once` and `counter_2_pow_63`: Android's last send counter is 2^64−2; the next seal() returns null
-     * and fails the channel as EXHAUSTED (never AUTH), as does a channel already at 2^64−1. 2^63 is an ordinary
-     * counter: the vector's value, then 2^63+1. In the engine, exhaustion at the P4's PING ends the session as
-     * TRANSPORT (NO_RESOURCES): no PONG, no RESET, one disconnect, no cooldown (FW-4).
-     */
-    @Test
-    fun androidNeverEmitsCounterTwoToTheSixtyFourMinusOne() {
-        val inner = hex(X2.innerHex("counter_max_once", 0))
-        afterX1Prefix().let { ch ->
-            ch.setCountersForTest(tx = -2L, rx = 1)
-            assertEquals("fffffffffffffffe", toHex(ch.seal(inner)!!.copyOfRange(1, 9)))
-            assertNull(ch.seal(inner))
-            assertEquals(State.FAILED, ch.state)
-            assertEquals(Failure.EXHAUSTED, ch.failure)
-        }
-        afterX1Prefix().let { ch ->
-            ch.setCountersForTest(tx = -1L, rx = 1)
-            assertNull(ch.seal(inner))
-            assertEquals(Failure.EXHAUSTED, ch.failure)
-        }
-        afterX1Prefix().let { ch ->
-            ch.setCountersForTest(tx = Long.MIN_VALUE, rx = 1)
-            val ping = hex(X2.innerHex("counter_2_pow_63", 0))
-            assertEquals(X2.valueHex("counter_2_pow_63", 0), toHex(ch.seal(ping)!!))
-            assertEquals("8000000000000001", toHex(ch.seal(ping)!!.copyOfRange(1, 9)))
-        }
+    // ---- tests --------------------------------------------------------------------------------
 
-        val r = rig()
-        x1Prefix(r)
-        setEngineCounters(r.engine, tx = -1L, rx = 1L)
-        r.send(Op.PING, 0, hex("09080706"))
-        assertEnded(r, PipeEnd(r.token, PipeEndKind.TRANSPORT, PipeError.NO_RESOURCES, unsettled = false, authenticated = true, ready = true), values = 3, disconnects = 1)
+    @Test
+    fun x2IsTheFirmwareFile() {
+        assertEquals(SHA256, X2.sha256)
+        // X2 shares X1's keys: the phone's sealed values here use the X1 phone-to-P4 key.
+        val frame = vectors.getValue("session_reset_paused").phone[0]
+        val ch = channel()
+        ch.hello()
+        ch.receive(X1_247[2].value)
+        ch.receive(X1_247[4].value)
+        ch.setCountersForTest(counterOf(frame.value), 1)
+        assertEquals(toHex(frame.value), toHex(ch.seal(frame.inner!!)!!))
     }
 
-    /**
-     * `plaintext_after_handshake`, `secure_hello_after_ready`, `truncated_data`: on an established channel hello()
-     * throws (state unchanged); the plaintext vector is the inner PING that Android seals into `replayed_counter`
-     * frame 0 (type 0x10, inner + 25 bytes); the truncated vector is that value cut to 24 bytes; the HELLO vector is
-     * X1's HELLO again. Engine runs assert every post-handshake value is DATA the P4 opens ([T_WINDOW]).
-     */
     @Test
-    fun androidSendsNoHelloPlaintextOrShortValueAfterTheHandshake() {
-        val ch = afterX1Prefix()
-        assertThrows(IllegalStateException::class.java) { ch.hello() }
-        assertEquals(State.ESTABLISHED, ch.state)
-        val plain = X2.value("plaintext_after_handshake", 0)
-        assertEquals(X2.innerHex("replayed_counter", 0), toHex(plain))
-        val sealed = ch.seal(plain)!!
-        assertEquals(X2.valueHex("replayed_counter", 0), toHex(sealed))
-        assertEquals(0x10, sealed[0].toInt())
-        assertEquals(plain.size + PipeSecureChannel.OVERHEAD, sealed.size)
-        assertEquals(toHex(sealed.copyOf(24)), X2.valueHex("truncated_data", 0))
-        assertEquals(X1.valueHex(1), X2.valueHex("secure_hello_after_ready", 0))
-    }
+    fun x2ContractVectors() = assertEquals(9, runGroup(CONTRACT))
 
-    /**
-     * `receive_window_overflow` with `oversize_value`, `inner_sequence_gap`, `inner_version_2`,
-     * `frame_for_future_stream`, `plaintext_after_handshake`, `truncated_data`: after X1's prefix the vector's OPEN
-     * (window 1024) arrives with the vector's 1025 upload bytes already queued on the socket. Android sends X1's
-     * OPEN_OK, then the vector's frames 2–5 byte for byte (207-byte DATA, the fullest values: exactly V = 244, inner
-     * P = 219), then 196 bytes (not the vector's 197) and nothing more; the P4's CREDIT then releases the last byte.
-     * Every value is well formed for the P4.
-     */
     @Test
-    fun androidStopsAtTheP4WindowWithTheVectorsOwnDataValues() {
-        val id = "receive_window_overflow"
-        val upload = (2..6).map { hex(X2.bodyHex(id, it)) }.reduce { a, b -> a + b }
-        assertEquals(1025, upload.size)
-        assertEquals(V247, PipeWire.valueLimit(247))
-        assertEquals(P247, PipeWire.frameLimit(247))
-        assertEquals(V247 + 1, X2.value("oversize_value", 0).size)
+    fun x2ContractSyntheticVectors() = assertEquals(20, runGroup(SYNTHETIC))
 
-        val r = rig()
-        x1Prefix(r)
-        val socket = FakeSocket().apply { feed(upload) }
-        r.connector.plan(443, ConnectPlan(socket))
-        r.write(X2.value(id, 0))
-        Poll.until("1024 bytes up") { r.dataBytes(1) == 1024 }
-        r.settle(300)
-        assertEquals("OPEN_OK + 5 DATA after HELLO_ACK", 9, r.link.sent.size)
-        assertEquals("OPEN_OK", X2.valueHex(id, 1), toHex(r.link.sent[3].value))
-        for (k in 2..5) assertEquals("DATA = vector frame $k", X2.valueHex(id, k), toHex(r.link.sent[k + 2].value))
-        val last = r.sync()[6]
-        assertEquals(7L, last.counter)
-        assertEquals(toHex(rawFrame(Op.DATA, 1, 6, 0, upload.copyOfRange(828, 1024))), last.frame.hexString)
-        assertEquals(12 + 196 + 25, r.link.sent[8].value.size)
-        assertEquals(X2.value(id, 6).size - 1, r.link.sent[8].value.size)
-        assertEquals(V247, r.link.sent.maxOf { it.value.size })
-        assertEquals(P247, r.sync().maxOf { it.frame.size })
-        assertEquals(1024, r.dataBytes(1))
-
-        r.p4.txCounter = 3
-        r.p4.inner.seq = 2
-        r.credit(1, 2048)
-        Poll.until("the last byte") { r.dataBytes(1) == 1025 }
-        r.awaitQuiet()
-        val tail = r.sync().last()
-        assertEquals(8L, tail.counter)
-        assertEquals(toHex(rawFrame(Op.DATA, 1, 7, 0, upload.copyOfRange(1024, 1025))), tail.frame.hexString)
-        assertTrue(r.ends.isEmpty())
-        assertPipeValuesWellFormed(r, setOf(1))
-    }
-
-    /**
-     * `open_ok_window_4097`, `open_ok_window_4096`, `credit_beyond_sent_plus_4096`, `credit_repeat_tolerated`: to the
-     * vectors' OPEN Android answers OPEN_OK with X1's window 1024 (`credit_beyond_sent_plus_4096` frame 1, inside
-     * 1..4096), never the 4096 or 4097 values. With no P4 DATA it sends no CREDIT; after 600 P4 bytes reach TCP,
-     * its CREDITs strictly increase (none repeats the current limit), stay at most 600 + 4096 (the P4's sent + 4096)
-     * and end at exactly 4696 (Q11).
-     */
     @Test
-    fun androidGrantsOpenOk1024AndNoCreditAheadOfP4Data() {
-        assertEquals(1024L, PipeWire.INITIAL_LIMIT)
-        assertEquals(4096, PipeWire.WINDOW)
-        val r = rig()
-        x1Prefix(r)
-        val socket = FakeSocket()
-        r.connector.plan(443, ConnectPlan(socket))
-        writeAndAwait(r, X2.value("credit_beyond_sent_plus_4096", 0), 4)
-        val openOk = toHex(r.link.sent[3].value)
-        assertEquals(X2.valueHex("credit_beyond_sent_plus_4096", 1), openOk)
-        assertNotEquals(X2.valueHex("open_ok_window_4096", 1), openOk)
-        assertNotEquals(X2.valueHex("open_ok_window_4097", 1), openOk)
-        assertEquals(toHex(rawFrame(Op.OPEN_OK, 1, 1, F_BOTH, le32(1024))), r.sync().last().frame.hexString)
-        r.settle(300)
-        assertEquals("no CREDIT without P4 data", 4, r.link.sent.size)
+    fun x2PhoneFramesBuiltByteForByte() = assertEquals(27, runGroup(BYTES))
 
-        val down = ByteArray(600) { (it * 7 + 3).toByte() }
-        r.p4.txCounter = 3
-        r.p4.inner.seq = 2
-        r.data(1, down)
-        Poll.until("600 bytes to TCP and CREDIT 4696") { socket.writtenBytes.size == 600 && r.credits(1).lastOrNull() == 4696L }
-        r.settle(200)
-        val credits = r.credits(1)
-        assertTrue("credits $credits", credits.isNotEmpty())
-        assertEquals(4696L, credits.last())
-        for ((a, b) in (listOf(1024L) + credits).zipWithNext()) assertTrue("credits $credits strictly increase", b > a)
-        assertTrue("credits $credits ≤ P4 sent + 4096", credits.all { it <= 600L + 4096L })
-        assertEquals(toHex(down), toHex(socket.writtenBytes))
-        assertTrue(r.ends.isEmpty())
-        assertPipeValuesWellFormed(r, setOf(1))
-    }
-
-    /**
-     * `open_err_vpn`: with the VPN prerequisite down, the vector's OPEN gets exactly the vector's OPEN_ERR 5 (counter
-     * 2, sequence 1) with no connect attempt; the session stays READY (no PipeEnd) and answers the P4's next PING.
-     */
     @Test
-    fun aDownVpnGivesTheVectorsOpenErr5AndTheSessionContinues() {
-        val r = rig()
-        x1Prefix(r)
-        r.gate.vpn = false
-        writeAndAwait(r, X2.value("open_err_vpn", 0), 4)
-        assertEquals(X2.valueHex("open_err_vpn", 1), toHex(r.link.sent[3].value))
-        r.settle(300)
-        assertEquals(4, r.link.sent.size)
-        assertTrue(r.connector.calls.isEmpty())
-        assertEquals(mapOf(PipeError.VPN_UNAVAILABLE to 1), r.engine.currentStats.refused)
-        r.p4.txCounter = 3
-        r.p4.inner.seq = 2
-        r.send(Op.PING, 0, hex("0a0b0c0d"))
-        r.await("PONG") { it.op == Op.PONG }
-        r.awaitQuiet()
-        assertTrue(r.ends.isEmpty())
-        assertEquals("ready", r.engine.currentStats.stage)
-        assertPipeValuesWellFormed(r, setOf(1))
-    }
+    fun x2PhoneFramesNeverBuilt() = assertEquals(49, runGroup(NEVER))
 
-    /**
-     * `late_close_for_ended_stream`: a failed connect makes Android answer the vector's OPEN with exactly the vector's
-     * OPEN_ERR 7; Android then never sends the vector's CLOSE (the phone never initiates CLOSE). The P4's CLOSE_ACK
-     * from `p4_sends_hex` (counter 3) for the retired ID is discarded: no reply, no PipeEnd, and the session answers
-     * the next PING.
-     */
     @Test
-    fun aFailedConnectGivesOpenErr7AndAndroidNeverSendsTheLateClose() {
-        val id = "late_close_for_ended_stream"
-        val r = rig()
-        x1Prefix(r)
-        r.connector.plan(443, ConnectPlan(error = PipeError.CONNECT_FAILED))
-        writeAndAwait(r, X2.value(id, 0), 4)
-        assertEquals(X2.valueHex(id, 1), toHex(r.link.sent[3].value))
-        r.settle(300)
-        assertEquals("no CLOSE after OPEN_ERR", 4, r.link.sent.size)
-        assertTrue(r.sync().none { it.op == Op.CLOSE })
-        assertEquals(mapOf(PipeError.CONNECT_FAILED to 1), r.engine.currentStats.refused)
+    fun x2OuterVectors() = assertEquals(26, runGroup(OUTER))
 
-        val closeAck = X2.sends(id)[1]
-        assertEquals(X2.valueHex(id, 3), toHex(closeAck))
-        r.write(closeAck)
-        r.settle(300)
-        assertEquals(4, r.link.sent.size)
-        assertTrue(r.ends.isEmpty())
-        r.p4.txCounter = 4
-        r.p4.inner.seq = 3
-        r.send(Op.PING, 0, hex("0a0b0c0d"))
-        r.await("PONG") { it.op == Op.PONG }
-        r.awaitQuiet()
-        assertEquals("ready", r.engine.currentStats.stage)
-        assertPipeValuesWellFormed(r, setOf(1))
-    }
-
-    /**
-     * `phone_reset_stream_0` is Android's own production value: after X1's prefix the P4 starts an OPEN (FIRST
-     * fragment only, counter 2, sequence 1) and goes silent; after the 2 s reassembly deadline Android sends its
-     * best-effort stream-0 RESET 13 (DEADLINE), which is exactly the vector's value, then disconnects. The P4 records
-     * teardown without cooldown; Android ends PROTOCOL (DEADLINE), which charges none either.
-     */
     @Test
-    fun androidsOwnStreamZeroResetIsTheVectorsValue() {
-        val r = rig()
-        x1Prefix(r)
-        val fragment = rawFrame(Op.OPEN, 1, 1, F_FIRST, openBody(ADDR_IPV4, hex("c000020a"), 443).copyOf(6))
-        val at = System.nanoTime()
-        r.sendFrame(fragment)
-        assertEnded(r, PipeEnd(r.token, PipeEndKind.PROTOCOL, PipeError.DEADLINE, unsettled = false, authenticated = true, ready = true), values = 4, disconnects = 1)
-        assertEquals(X2.valueHex("phone_reset_stream_0", 0), toHex(r.link.sent[3].value))
-        assertEquals(X2.innerHex("phone_reset_stream_0", 0), r.sync().last().frame.hexString)
-        assertTrue("RESET after the reassembly deadline", ms(at, r.link.sent[3].atNanos) >= PipeWire.REASSEMBLY_DEADLINE_MS - 10)
-        assertPipeValuesWellFormed(r, emptySet())
-    }
-
-    /**
-     * `service_changed_after_ready`: the P4 ends a READY session on Service Changed; Android sees link loss at READY:
-     * TRANSPORT (CANCELLED), authenticated and ready, no RESET (R7: nothing after a disconnect), no cooldown.
-     */
-    @Test
-    fun linkLossAfterServiceChangedIsTransportWithNoReset() {
-        assertEquals(0, X2.frames("service_changed_after_ready").size)
-        val r = rig()
-        x1Prefix(r)
-        r.engine.linkLost(r.token)
-        assertEnded(r, PipeEnd(r.token, PipeEndKind.TRANSPORT, PipeError.CANCELLED, unsettled = false, authenticated = true, ready = true), values = 3, disconnects = 0)
-        assertPipeValuesWellFormed(r, emptySet())
+    fun x2EveryVectorIsChecked() {
+        register()
+        assertEquals(131, vectors.size)
+        assertEquals(vectors.keys, checks.keys)
+        val bySource = vectors.values.groupBy({ it.source }, { checks.getValue(it.id).first })
+        assertEquals(setOf(CONTRACT), bySource.getValue("contract").toSet())
+        assertEquals(setOf(SYNTHETIC), bySource.getValue("contract_synthetic").toSet())
+        assertEquals(setOf(BYTES, NEVER, OUTER), bySource.getValue("p4_production").toSet())
     }
 }

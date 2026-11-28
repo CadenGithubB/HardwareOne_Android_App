@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit
 /**
  * Two [PipeEngine] rules around the inner HELLO_ACK and the best-effort RESET, driven through the
  * public engine API over the firmware's MTU-247 golden handshake
- * (`phone_secure_channel_v1_vectors.json`).
+ * (`phone_secure_channel_v1_pipe_v2_vectors.json`).
  *
  * - **The best-effort RESET is never waited for** (DECISIONS R7, R10). The disconnect follows
  *   [PipeEngine.RESET_GRACE_MS] after the RESET call started, from the watchdog thread, even while
@@ -45,7 +45,7 @@ class PipeEngineResetAndReadinessTest {
     // ---- The best-effort RESET (R7, R10) --------------------------------------------------------
 
     /**
-     * cancel() once READY submits the encrypted stream-0 RESET(14) (inner seq 1, counter 2), and
+     * cancel() once READY submits the encrypted stream-0 RESET(18, PAUSED) (inner seq 1, counter 2), and
      * that call then blocks in the binder. The link is disconnected RESET_GRACE_MS after the call
      * started and the session ends CANCELLED and unsettled, both while the call is still blocked.
      * No session is admitted while the engine thread is still inside that call; once it returns,
@@ -59,14 +59,14 @@ class PipeEngineResetAndReadinessTest {
         rig.engine.cancel()
         rig.waitUntil("RESET submitted") { rig.link.calls.size == 4 }
         val reset = rig.link.calls[3]
-        assertEquals(toHex(toP4(2, rawFrame(Op.RESET, 0, 1, F_BOTH, le16(PipeError.CANCELLED.code)))), toHex(reset.value))
+        assertEquals(toHex(toP4(2, rawFrame(Op.RESET, 0, 1, F_BOTH, le16(PipeError.PAUSED.code)))), toHex(reset.value))
 
         rig.waitUntil("disconnect while the RESET call is blocked") { rig.link.disconnects.isNotEmpty() }
         val disconnectMs = ms(reset.startedNanos, rig.link.disconnects.single())
         assertTrue("disconnect $disconnectMs ms after the RESET call started", disconnectMs in 150.0..1_000.0)
         rig.waitUntil("PipeEnd while the RESET call is blocked") { rig.ends.isNotEmpty() }
         assertEquals(
-            listOf(PipeEnd(1L, PipeEndKind.CANCELLED, PipeError.CANCELLED, unsettled = true, authenticated = true, ready = true)),
+            listOf(PipeEnd(1L, PipeEndKind.CANCELLED, PipeError.PAUSED, unsettled = true, authenticated = true, ready = true)),
             rig.ends.toList(),
         )
         assertFalse("the RESET call is still blocked", reset.returned)
@@ -82,7 +82,7 @@ class PipeEngineResetAndReadinessTest {
         rig.engine.subscribed(2L)
         rig.waitUntil("the new session's HELLO") { second.calls.size == 1 }
         // Same injected private key; the FakeRandom has run out, so the nonce repeats its last pattern.
-        assertEquals("01" + vectorHex("phone_public_key_hex") + "1112131415161718".repeat(2), toHex(second.calls[0].value))
+        assertEquals("0101" + vectorHex("phone_public_key_hex") + "1112131415161718".repeat(2), toHex(second.calls[0].value))
         assertEquals("nothing more on the old link", 4, rig.link.calls.size)
         assertEquals(1, rig.link.disconnects.size)
         assertEquals("the late return reports nothing", 1, rig.ends.size)
@@ -100,11 +100,11 @@ class PipeEngineResetAndReadinessTest {
         rig.engine.cancel()
         rig.waitUntil("RESET returned") { rig.link.calls.size == 4 && rig.link.calls[3].returned }
         val reset = rig.link.calls[3]
-        assertEquals(toHex(toP4(2, rawFrame(Op.RESET, 0, 1, F_BOTH, le16(PipeError.CANCELLED.code)))), toHex(reset.value))
+        assertEquals(toHex(toP4(2, rawFrame(Op.RESET, 0, 1, F_BOTH, le16(PipeError.PAUSED.code)))), toHex(reset.value))
         rig.engine.onNotificationSent(1L, 0)
         rig.waitUntil("PipeEnd") { rig.ends.isNotEmpty() }
         assertEquals(
-            listOf(PipeEnd(1L, PipeEndKind.CANCELLED, PipeError.CANCELLED, unsettled = false, authenticated = true, ready = true)),
+            listOf(PipeEnd(1L, PipeEndKind.CANCELLED, PipeError.PAUSED, unsettled = false, authenticated = true, ready = true)),
             rig.ends.toList(),
         )
         val disconnectMs = ms(reset.startedNanos, rig.link.disconnects.single())
@@ -121,11 +121,11 @@ class PipeEngineResetAndReadinessTest {
         rig.engine.cancel()
         rig.waitUntil("PipeEnd") { rig.ends.isNotEmpty() }
         assertEquals(
-            listOf(PipeEnd(1L, PipeEndKind.CANCELLED, PipeError.CANCELLED, unsettled = true, authenticated = true, ready = true)),
+            listOf(PipeEnd(1L, PipeEndKind.CANCELLED, PipeError.PAUSED, unsettled = true, authenticated = true, ready = true)),
             rig.ends.toList(),
         )
         val reset = rig.link.calls[3]
-        assertEquals(toHex(toP4(2, rawFrame(Op.RESET, 0, 1, F_BOTH, le16(PipeError.CANCELLED.code)))), toHex(reset.value))
+        assertEquals(toHex(toP4(2, rawFrame(Op.RESET, 0, 1, F_BOTH, le16(PipeError.PAUSED.code)))), toHex(reset.value))
         val afterReturnMs = ms(reset.returnedNanos, rig.link.disconnects.single())
         assertTrue("disconnect $afterReturnMs ms after the RESET call returned", afterReturnMs < PipeEngine.RESET_GRACE_MS - 50.0)
         assertEquals(4, rig.link.calls.size)
@@ -135,7 +135,7 @@ class PipeEngineResetAndReadinessTest {
 
     /**
      * R9: a P4 offering max_value 20 (sending its HELLO in two fragments at that limit) gets a
-     * HELLO_ACK of three inner frames of 20, 20 and 16 bytes (8 + 8 + 4 body bytes), inner seq 0–2,
+     * HELLO_ACK of three inner frames of 20 bytes each (8 + 8 + 8 body bytes), inner seq 0–2,
      * outer counters 1–3. Each waits for the previous completion; the stage is "secure" until the
      * third completes, then "ready".
      */
@@ -147,7 +147,7 @@ class PipeEngineResetAndReadinessTest {
         val expected = listOf(
             "01 02 0000 00000000 0800 01 00 | 0102030405060708",
             "01 02 0000 01000000 0800 00 00 | 1112131415161718",
-            "01 02 0000 02000000 0400 02 00 | 0200 1400",
+            "01 02 0000 02000000 0800 02 00 | 0303 1400 03000000",
         )
         for ((i, inner) in expected.withIndex()) {
             val index = 2 + i
@@ -240,6 +240,8 @@ class PipeEngineResetAndReadinessTest {
             onStage = { _, stage -> stages += stage },
             random = FakeRandom(vector("phone_nonce_hex"), hex("1112131415161718")),
             privateKey = { vector("phone_private_key_hex") },
+            // The golden HELLO_ACK answers RELAY_ON | CONSOLE_WANTED.
+            console = PipeConsole().apply { setWanted(true) },
         ).also { engines += it }
 
         fun newLink(): Link = Link().also { links += it }

@@ -72,9 +72,9 @@ class PipeEngineTest {
         r.awaitStage("secure")
         Thread.sleep(100)
         assertEquals("only HELLO and CONFIRM before the inner HELLO", 2, r.link.sent.size)
-        sendRaw(r, "01 01 0000 00000000 0c00 03 00 | 0807060504030201 02 00 e701")
+        sendRaw(r, "01 01 0000 00000000 1000 03 00 | 0807060504030201 03 00 e701 03000000")
         val ack = r.await("HELLO_ACK") { it.op == Op.HELLO_ACK }
-        assertEquals(golden("01 02 0000 00000000 1400 03 00 | 0807060504030201 1817161514131211 02 00 e701"), toHex(ack.bytes))
+        assertEquals(golden("01 02 0000 00000000 1800 03 00 | 0807060504030201 1817161514131211 03 01 e701 01000000"), toHex(ack.bytes))
         assertEquals(1L, ack.counter)
         r.awaitStage("ready")
         Thread.sleep(200)
@@ -118,7 +118,7 @@ class PipeEngineTest {
         assertTrue(r.begin())
         r.subscribe()
         r.awaitStage("secure")
-        sendRaw(r, "01 01 0000 00000000 0c00 03 00 | 0807060504030201 02 00 e701")
+        sendRaw(r, "01 01 0000 00000000 1000 03 00 | 0807060504030201 03 00 e701 03000000")
         r.await("HELLO_ACK") { it.op == Op.HELLO_ACK }
         r.awaitStage("ready")
 
@@ -136,7 +136,9 @@ class PipeEngineTest {
         // OPEN id 2 for relay.example.com:8443 is not the approved target: OPEN_ERR(4), no connect.
         sendRaw(r, "01 10 0200 02000000 1900 03 00 | 00040000 fb20 03 11 72656c61792e6578616d706c652e636f6d")
         val err = r.await("OPEN_ERR") { it.op == Op.OPEN_ERR }
-        assertEquals(golden("01 12 0200 02000000 0200 03 00 | 0400"), toHex(err.bytes))
+        // Behind stream 1's first CREDIT (queued with its OPEN_OK).
+        assertEquals(3L, err.seq)
+        assertEquals(golden("01 12 0200 SSSSSSSS 0200 03 00 | 0400", err.seq), toHex(err.bytes))
         val denied = r.gate.seen.last()
         assertEquals(ADDR_DNS, denied.type)
         assertArrayEquals(RELAY_NAME, denied.host)
@@ -361,13 +363,14 @@ class PipeEngineTest {
         r.openStream(1, 443, socket)
         r.data(1, pattern(1024, 4))
         r.settle(400)
-        assertTrue("no credit while nothing was consumed", r.credits(1).isEmpty())
+        // Only the first grant (consumed 0 + 4096, right after OPEN_OK) while nothing was consumed.
+        assertEquals("no credit beyond the first grant while nothing was consumed", listOf(4096L), r.credits(1))
         assertEquals(0, socket.writtenBytes.size)
 
         socket.holdWrites(false)
         Poll.until("bytes reach TCP") { socket.writtenBytes.size == 1024 }
-        val credit = r.await("CREDIT once storage freed") { it.op == Op.CREDIT && it.id == 1 }
-        assertTrue(u32(credit.body, 0) in (grantOf(r, 1) + 1)..(1024L + 4096L))
+        val credit = r.await("CREDIT once storage freed") { it.op == Op.CREDIT && it.id == 1 && u32(it.body, 0) > 4096L }
+        assertTrue(u32(credit.body, 0) in 4097L..(1024L + 4096L))
     }
 
     /** DATA beyond OPEN_OK's grant is an authenticated flow violation: PROTOCOL, one sealed RESET(12). */
@@ -377,7 +380,10 @@ class PipeEngineTest {
         r.ready()
         val socket = FakeSocket().apply { holdWrites(true) }
         r.openStream(1, 443, socket)
-        r.data(1, pattern(grantOf(r, 1).toInt(), 4))
+        // OPEN_OK grants 1024, the CREDIT right behind it consumed (0) + 4096.
+        r.await("first CREDIT") { it.op == Op.CREDIT && it.id == 1 }
+        assertEquals(listOf(4096L), r.credits(1))
+        r.data(1, pattern(4096, 4))
         r.awaitQuiet(extraMs = 100)
         val mark = r.link.sent.size
 
@@ -692,7 +698,8 @@ class PipeEngineTest {
         Poll.until("stale socket closed") { stale.returned && stale.socket.closed }
         r.settle(300)
         assertEquals("nothing more on the old link", oldValues, old.link.sent.size)
-        assertEquals("no stale OPEN_OK/OPEN_ERR on the new link", 2, r.sync(fresh).size)
+        // HELLO_ACK, OPEN_OK and its first CREDIT.
+        assertEquals("no stale OPEN_OK/OPEN_ERR on the new link", 3, r.sync(fresh).size)
         assertFalse(socket.closed)
         assertEquals(1, r.connector.callsTo(443))
         assertEquals(1, r.connector.callsTo(8443))

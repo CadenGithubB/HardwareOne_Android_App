@@ -19,22 +19,29 @@ import java.security.SecureRandom
  * channel's key schedule but shares no code with `security/SecureChannel`: the label, the
  * unsigned counters and the failure rules are the pipe's own.
  *
- * Handshake, once per BLE session:
- *   1. phone → HELLO       = 01 ‖ phonePub(32) ‖ phoneNonce(16)
- *   2. P4    → HELLO_ACK   = 02 ‖ devicePub(32) ‖ deviceNonce(16)
+ * Handshake, once per BLE session (byte 1 of HELLO and HELLO_ACK is the channel version,
+ * [CHANNEL_VERSION] = 1; version N keys with the label `HW1-PIPE-v<N>`):
+ *   1. phone → HELLO       = 01 ‖ 01 ‖ phonePub(32) ‖ phoneNonce(16)   (50 B)
+ *   2. P4    → HELLO_ACK   = 02 ‖ 01 ‖ devicePub(32) ‖ deviceNonce(16) (50 B, a minimum: bytes past
+ *      50 are ignored)
  *   3. shared = X25519(phonePriv, devicePub); a low-order point or all-zero result is an auth failure
  *   4. K = HKDF-SHA256(ikm = shared ‖ PSK, salt = phoneNonce ‖ deviceNonce, info = "HW1-PIPE-v1", L = 64)
  *      kP2D = K[0:32] (phone → P4), kD2P = K[32:64] (P4 → phone)
  *   5. phone → CONFIRM     = 03 ‖ AEAD(kP2D, nonce(0, 0), "ok")
  *      P4    → CONFIRM_ACK = 04 ‖ AEAD(kD2P, nonce(1, 0), "ok")   → ESTABLISHED
- * Until established the P4 may instead answer REJECT = 05 ‖ reason.
+ * Until established the P4 may instead answer REJECT = 05 ‖ reason [‖ more] (a minimum of 2 bytes):
+ * `05 02` a failed handshake (wrong secret or pairing code), `05 04 <device version>` another
+ * channel version, which the P4 checks before any key or pairing work. That REJECT, and a HELLO_ACK
+ * naming another version or too short to carry one (a firmware from before the version byte), fail
+ * the channel as [Failure.VERSION], never [Failure.AUTH].
  *
  * DATA = `10 ‖ counter(u64 BE) ‖ ciphertext ‖ tag(16)`: ChaCha20-Poly1305-IETF without AAD, nonce
  * `dir(u32 BE) ‖ counter(u64 BE)`. Counters are unsigned 64-bit. A received counter must be above
  * the last accepted one (gaps allowed) and is committed only after its tag verifies. Sent counters
  * start at 1 and never reach 2^64 − 1; exhaustion ends the channel as [Failure.EXHAUSTED].
  *
- * Every receive-side failure is terminal ([Failure.AUTH]) and wipes the key material, so one
+ * Every receive-side failure is terminal ([Failure.AUTH], or [Failure.VERSION] as above) and wipes
+ * the key material, so one
  * instance serves exactly one session. Not thread-safe: the owner serialises all calls.
  *
  * Zeroing is best effort: [wipe] (and every move to FAILED) fills each key, PSK and private-key
@@ -50,8 +57,12 @@ class PipeSecureChannel(
 ) {
     enum class State { NEW, AWAIT_HELLO_ACK, AWAIT_CONFIRM_ACK, ESTABLISHED, FAILED }
 
-    /** Why the channel is FAILED: any receive-side failure, or the TX counter running out. */
-    enum class Failure { AUTH, EXHAUSTED }
+    /**
+     * Why the channel is FAILED: any receive-side failure ([AUTH]), another channel version
+     * ([VERSION]: a REJECT `05 04`, or a HELLO_ACK of another version or none), or the TX counter
+     * running out ([EXHAUSTED]).
+     */
+    enum class Failure { AUTH, VERSION, EXHAUSTED }
 
     /** The outcome of one received GATT value. */
     sealed class Rx {
@@ -64,8 +75,15 @@ class PipeSecureChannel(
         /** One authenticated DATA payload. */
         class Data(val plaintext: ByteArray) : Rx()
 
-        /** The P4 refused the handshake (REJECT); the channel is FAILED. */
-        class Rejected(val reason: Int) : Rx()
+        /**
+         * The P4 refused the handshake (REJECT); the channel is FAILED ([Failure.AUTH], or
+         * [Failure.VERSION] for [REJECT_VERSION], where [deviceVersion] is the P4's channel version
+         * when the REJECT carries it).
+         */
+        class Rejected(val reason: Int, val deviceVersion: Int? = null) : Rx()
+
+        /** A HELLO_ACK of another channel version, or too short to carry one: FAILED ([Failure.VERSION]). */
+        data object Version : Rx()
 
         /** Anything else: the channel is FAILED. */
         data object Invalid : Rx()
@@ -94,8 +112,9 @@ class PipeSecureChannel(
         random(phoneNonce)
         val out = ByteArray(HELLO_SIZE)
         out[0] = T_HELLO
-        pub.copyInto(out, 1)
-        phoneNonce.copyInto(out, 1 + KEY)
+        out[1] = CHANNEL_VERSION.toByte()
+        pub.copyInto(out, 2)
+        phoneNonce.copyInto(out, 2 + KEY)
         state = State.AWAIT_HELLO_ACK
         return out
     }
@@ -144,18 +163,28 @@ class PipeSecureChannel(
     }
 
     private fun rejection(value: ByteArray): Rx? {
-        if (value.size != REJECT_SIZE || value[0] != T_REJECT) return null
+        if (value.size < REJECT_SIZE || value[0] != T_REJECT) return null
+        val reason = value[1].toInt() and 0xff
+        if (reason == REJECT_VERSION) {
+            fail(Failure.VERSION)
+            return Rx.Rejected(reason, if (value.size > REJECT_SIZE) value[2].toInt() and 0xff else null)
+        }
         fail(Failure.AUTH)
-        return Rx.Rejected(value[1].toInt() and 0xff)
+        return Rx.Rejected(reason)
     }
 
     private fun helloAck(value: ByteArray): Rx {
-        if (value.size != HELLO_SIZE || value[0] != T_HELLO_ACK) return invalid()
+        if (value.isEmpty() || value[0] != T_HELLO_ACK) return invalid()
+        // Too short to carry the version byte (a firmware from before it) or another version: by name.
+        if (value.size < HELLO_SIZE || (value[1].toInt() and 0xff) != CHANNEL_VERSION) {
+            fail(Failure.VERSION)
+            return Rx.Version
+        }
         val shared = ByteArray(KEY)
         val agreed = try {
             X25519Agreement().run {
                 init(X25519PrivateKeyParameters(secret, 0))
-                calculateAgreement(X25519PublicKeyParameters(value, 1), shared, 0)
+                calculateAgreement(X25519PublicKeyParameters(value, 2), shared, 0)
             }
             true
         } catch (e: IllegalStateException) {
@@ -169,7 +198,7 @@ class PipeSecureChannel(
         }
         val ikm = shared + psk
         shared.fill(0)
-        val salt = phoneNonce + value.copyOfRange(1 + KEY, HELLO_SIZE)
+        val salt = phoneNonce + value.copyOfRange(2 + KEY, HELLO_SIZE)
         val okm = ByteArray(2 * KEY)
         HKDFBytesGenerator(SHA256Digest()).run {
             init(HKDFParameters(ikm, salt, LABEL.toByteArray(Charsets.US_ASCII)))
@@ -248,7 +277,12 @@ class PipeSecureChannel(
     companion object {
         /** DATA type byte, counter and tag: `size(DATA) = size(plaintext) + OVERHEAD`. */
         const val OVERHEAD = 25
-        const val HELLO_SIZE = 49
+        /** HELLO / HELLO_ACK byte 1 (`hw1phone::kChannelVersion`). */
+        const val CHANNEL_VERSION = 1
+        /** HELLO / HELLO_ACK: type, version, key, nonce. A received HELLO_ACK may be longer. */
+        const val HELLO_SIZE = 50
+        /** REJECT reason byte for another channel version (`hw1phone::kRejectVersion`); the P4's version follows. */
+        const val REJECT_VERSION = 4
         const val CONFIRM_SIZE = 19
         const val LABEL = "HW1-PIPE-v1"
         /** Nonce direction tags: phone → P4 and P4 → phone. */
@@ -266,7 +300,7 @@ class PipeSecureChannel(
         private const val KEY = 32
         private const val NONCE = 16
         private const val TAG = 16
-        private const val REJECT_SIZE = 2
+        private const val REJECT_SIZE = 2 // a minimum
         private const val U64_MAX = -1L // 0xFFFFFFFFFFFFFFFF
         private const val T_HELLO: Byte = 0x01
         private const val T_HELLO_ACK: Byte = 0x02

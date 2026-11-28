@@ -375,6 +375,14 @@ internal fun statusLabel(
     state: ConnectionState,
     authenticated: Boolean,
     user: String? = null,
+    /** The console runs on the phone link: said after the state, so the transport is always visible. */
+    viaLink: Boolean = false,
+): String = statusLabelOnly(state, authenticated, user) + if (viaLink) " · via phone link" else ""
+
+private fun statusLabelOnly(
+    state: ConnectionState,
+    authenticated: Boolean,
+    user: String?,
 ): String = when (state) {
     is ConnectionState.Disconnected -> "● disconnected"
     is ConnectionState.Scanning -> "◌ scanning"

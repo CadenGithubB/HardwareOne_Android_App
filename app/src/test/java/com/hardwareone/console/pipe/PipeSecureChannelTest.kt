@@ -25,7 +25,7 @@ import java.nio.ByteBuffer
 
 /**
  * HW1-PIPE-v1, phone side, against the firmware's golden transcript (copied verbatim from
- * hardwareone-idf `tools/ble_secure/fixtures/phone_secure_channel_v1_vectors.json`) and the
+ * hardwareone-idf `tools/ble_secure/fixtures/phone_secure_channel_v1_pipe_v2_vectors.json`) and the
  * negative cases of `test/host/phone_secure_channel_harness.cpp`, seen from the initiator.
  *
  * Expected values come from the JSON or from the reference helpers at the bottom, which use
@@ -37,7 +37,7 @@ import java.nio.ByteBuffer
  */
 class PipeSecureChannelTest {
     private val vectors: JSONObject =
-        javaClass.getResourceAsStream("/pipe/phone_secure_channel_v1_vectors.json")!!
+        javaClass.getResourceAsStream("/pipe/phone_secure_channel_v1_pipe_v2_vectors.json")!!
             .use { JSONObject(String(it.readBytes(), Charsets.UTF_8)) }
 
     private fun fx(name: String): ByteArray = hex(vectors.getString(name))
@@ -90,7 +90,7 @@ class PipeSecureChannelTest {
     /** A receive() or seal() result as text, so each table row can name what it must return. */
     private fun outcome(result: Any?): String = when (result) {
         null -> "null"
-        is Rx.Rejected -> "Rejected(${result.reason})"
+        is Rx.Rejected -> "Rejected(${result.reason}${result.deviceVersion?.let { ", $it" } ?: ""})"
         is Rx.Reply, is Rx.Data -> result.javaClass.simpleName
         else -> result.toString()
     }
@@ -117,8 +117,9 @@ class PipeSecureChannelTest {
         val hello = ch.hello()
         assertEquals(vectors.getString("hello_hex"), toHex(hello))
         assertEquals(PipeSecureChannel.HELLO_SIZE, hello.size)
-        assertEquals(vectors.getString("phone_public_key_hex"), toHex(hello.copyOfRange(1, 33)))
-        assertEquals(vectors.getString("phone_nonce_hex"), toHex(hello.copyOfRange(33, 49)))
+        assertEquals("0101", toHex(hello.copyOf(2))) // HELLO, channel version 1
+        assertEquals(vectors.getString("phone_public_key_hex"), toHex(hello.copyOfRange(2, 34)))
+        assertEquals(vectors.getString("phone_nonce_hex"), toHex(hello.copyOfRange(34, 50)))
         assertEquals("an injected key leaves only the nonce to draw", 1, random.calls)
         assertEquals(State.AWAIT_HELLO_ACK, ch.state)
 
@@ -166,8 +167,8 @@ class PipeSecureChannelTest {
         val devicePriv = fx("device_private_key_hex")
         assertEquals(vectors.getString("phone_public_key_hex"), toHex(refPublic(phonePriv)))
         assertEquals(vectors.getString("device_public_key_hex"), toHex(refPublic(devicePriv)))
-        assertEquals(vectors.getString("device_public_key_hex"), toHex(fx("hello_ack_hex").copyOfRange(1, 33)))
-        assertEquals(vectors.getString("device_nonce_hex"), toHex(fx("hello_ack_hex").copyOfRange(33, 49)))
+        assertEquals(vectors.getString("device_public_key_hex"), toHex(fx("hello_ack_hex").copyOfRange(2, 34)))
+        assertEquals(vectors.getString("device_nonce_hex"), toHex(fx("hello_ack_hex").copyOfRange(34, 50)))
 
         val shared = refShared(phonePriv, fx("device_public_key_hex"))
         assertEquals(vectors.getString("shared_secret_hex"), toHex(shared))
@@ -205,7 +206,9 @@ class PipeSecureChannelTest {
         assertEquals(0, PipeSecureChannel.DIR_P2D)
         assertEquals(1, PipeSecureChannel.DIR_D2P)
         assertEquals(25, PipeSecureChannel.OVERHEAD)
-        assertEquals(49, PipeSecureChannel.HELLO_SIZE)
+        assertEquals(50, PipeSecureChannel.HELLO_SIZE)
+        assertEquals(1, PipeSecureChannel.CHANNEL_VERSION)
+        assertEquals(4, PipeSecureChannel.REJECT_VERSION)
         assertEquals(19, PipeSecureChannel.CONFIRM_SIZE)
         assertEquals("HW1-PIPE-v1", PipeSecureChannel.LABEL)
     }
@@ -261,7 +264,11 @@ class PipeSecureChannelTest {
         for (mask in intArrayOf(0x01, 0x80)) {
             for (i in ack.indices) {
                 val ch = awaitingConfirmAck()
-                assertSame("byte $i ^ $mask", Rx.Invalid, ch.receive(flipped(ack, i, mask)))
+                val rx = ch.receive(flipped(ack, i, mask))
+                // 04 ^ 01 is the REJECT type, and a REJECT is a minimum of two bytes: an AUTH
+                // REJECT naming the next byte (0x77 here), still a failure.
+                if (i == 0 && mask == 0x01) assertEquals("Rejected(${ack[1].toInt() and 0xff})", outcome(rx))
+                else assertSame("byte $i ^ $mask", Rx.Invalid, rx)
                 assertEquals(State.FAILED, ch.state)
                 assertEquals(Failure.AUTH, ch.failure)
                 assertWiped(ch, "byte $i ^ $mask")
@@ -273,13 +280,49 @@ class PipeSecureChannelTest {
     // ---- Handshake: framing --------------------------------------------------------------------
 
     @Test
-    fun helloAckMustBeExactly49Bytes() {
+    fun helloAckIsAMinimumOf50Bytes() {
         val ack = fx("hello_ack_hex")
-        for (frame in listOf(ack.copyOf(48), ack + byteArrayOf(0), ByteArray(0), byteArrayOf(2))) {
+        // Bytes past 50 are ignored: the same CONFIRM, the handshake goes on.
+        val longer = awaitingHelloAck()
+        assertEquals(vectors.getString("confirm_hex"), toHex(assertReply(longer.receive(ack + byteArrayOf(0, 0)))))
+        assertSame(Rx.Established, longer.receive(fx("confirm_ack_hex")))
+        // Too short to carry the version byte and key (a firmware from before the byte): VERSION.
+        for (frame in listOf(ack.copyOf(49), byteArrayOf(2))) {
             val ch = awaitingHelloAck()
-            assertInvalid(ch, ch.receive(frame))
-            assertTerminal(ch)
+            assertSame(Rx.Version, ch.receive(frame))
+            assertEquals(Failure.VERSION, ch.failure)
+            assertWiped(ch)
+            assertTerminal(ch, Failure.VERSION)
         }
+        val empty = awaitingHelloAck()
+        assertInvalid(empty, empty.receive(ByteArray(0)))
+        assertTerminal(empty)
+    }
+
+    @Test
+    fun anotherChannelVersionIsAVersionFailureNeverAuth() {
+        // HELLO_ACK naming version 2 (or 0): by name, before any key work.
+        for (version in listOf(0, 2, 0xff)) {
+            val ch = awaitingHelloAck()
+            assertSame(Rx.Version, ch.receive(fx("hello_ack_hex").also { it[1] = version.toByte() }))
+            assertEquals(State.FAILED, ch.state)
+            assertEquals(Failure.VERSION, ch.failure)
+            assertWiped(ch, "version $version")
+            assertTerminal(ch, Failure.VERSION)
+        }
+        // REJECT 05 04 <device version>, in either handshake phase; the version byte is optional.
+        for (ch in listOf(awaitingHelloAck(), awaitingConfirmAck())) {
+            val rx = ch.receive(hex("050401"))
+            assertEquals("Rejected(4, 1)", outcome(rx))
+            assertEquals(Failure.VERSION, ch.failure)
+            assertWiped(ch, "REJECT 05 04 01")
+            assertTerminal(ch, Failure.VERSION)
+        }
+        val bare = awaitingHelloAck()
+        assertEquals("Rejected(4)", outcome(bare.receive(hex("0504"))))
+        assertEquals(Failure.VERSION, bare.failure)
+        // The phone's own HELLO carries version 1 in byte 1.
+        assertEquals(1, channel().hello()[1].toInt())
     }
 
     @Test
@@ -301,7 +344,6 @@ class PipeSecureChannelTest {
             helloAck.copyOf().also { it[0] = 0x01 },
             helloAck.copyOf().also { it[0] = 0x03 },
             helloAck.copyOf().also { it[0] = 0x04 },
-            helloAck.copyOf().also { it[0] = 0x05 }, // REJECT type, but not 2 bytes
             helloAck.copyOf().also { it[0] = 0x10 },
             fx("hello_hex"),
             confirmAck,
@@ -314,7 +356,6 @@ class PipeSecureChannelTest {
         val whileAwaitingConfirmAck = listOf(
             confirmAck.copyOf().also { it[0] = 0x02 },
             confirmAck.copyOf().also { it[0] = 0x03 },
-            confirmAck.copyOf().also { it[0] = 0x05 },
             confirmAck.copyOf().also { it[0] = 0x10 },
             fx("confirm_hex"),
             helloAck, // a repeated HELLO_ACK
@@ -340,7 +381,7 @@ class PipeSecureChannelTest {
         for (point in lowOrder) {
             // The reference ladder confirms each point really yields an all-zero shared secret.
             assertEquals(point, "00".repeat(32), toHex(refShared(fx("phone_private_key_hex"), hex(point))))
-            val frame = fx("hello_ack_hex").also { hex(point).copyInto(it, 1) }
+            val frame = fx("hello_ack_hex").also { hex(point).copyInto(it, 2) }
             val ch = awaitingHelloAck()
             val rx = try {
                 ch.receive(frame)
@@ -368,11 +409,14 @@ class PipeSecureChannelTest {
         // The reason is an unsigned byte.
         val high = awaitingHelloAck().receive(hex("05ff"))
         assertEquals(255, (high as Rx.Rejected).reason)
-        // Only exactly two bytes are a REJECT.
-        for (frame in listOf(hex("05"), hex("050200"))) {
-            val ch = awaitingConfirmAck()
-            assertInvalid(ch, ch.receive(frame))
-        }
+        // A REJECT is a minimum of two bytes: later bytes are read only for reason 4.
+        val longer = awaitingConfirmAck()
+        assertEquals("Rejected(2)", outcome(longer.receive(hex("050200"))))
+        assertEquals(Failure.AUTH, longer.failure)
+        // Any 05-typed value of two bytes or more in the handshake is a REJECT, whatever its length.
+        assertEquals("Rejected(1)", outcome(awaitingHelloAck().receive(fx("hello_ack_hex").also { it[0] = 0x05 })))
+        val short = awaitingConfirmAck()
+        assertInvalid(short, short.receive(hex("05")))
     }
 
     @Test
@@ -517,7 +561,7 @@ class PipeSecureChannelTest {
     @Test
     fun aHandshakeFailureLeavesTheChannelFailed() {
         val ch = awaitingHelloAck()
-        assertInvalid(ch, ch.receive(fx("hello_ack_hex").copyOf(48)))
+        assertInvalid(ch, ch.receive(fx("hello_ack_hex").also { it[0] = 0x04 }))
         // The real HELLO_ACK, CONFIRM_ACK and DATA are all refused afterwards.
         assertSame(Rx.Invalid, ch.receive(fx("hello_ack_hex")))
         assertSame(Rx.Invalid, ch.receive(fx("confirm_ack_hex")))
@@ -610,11 +654,15 @@ class PipeSecureChannelTest {
         val helloAck = fx("hello_ack_hex")
         val confirmAck = fx("confirm_ack_hex")
         val first = p4Frame(1, ascii("x"))
-        val lowOrder = { point: String -> helloAck.copyOf().also { hex(point).copyInto(it, 1) } }
+        val lowOrder = { point: String -> helloAck.copyOf().also { hex(point).copyInto(it, 2) } }
         val paths = listOf(
             FailPath("NEW: any frame", "Invalid", Failure.AUTH, { channel() }) { it.receive(helloAck) },
             FailPath("HELLO_ACK: REJECT", "Rejected(2)", Failure.AUTH, ::awaitingHelloAck) { it.receive(hex("0502")) },
-            FailPath("HELLO_ACK: 48 bytes", "Invalid", Failure.AUTH, ::awaitingHelloAck) { it.receive(helloAck.copyOf(48)) },
+            FailPath("HELLO_ACK: 49 bytes", "Version", Failure.VERSION, ::awaitingHelloAck) { it.receive(helloAck.copyOf(49)) },
+            FailPath("HELLO_ACK: version 2", "Version", Failure.VERSION, ::awaitingHelloAck) {
+                it.receive(helloAck.copyOf().also { f -> f[1] = 2 })
+            },
+            FailPath("HELLO_ACK: REJECT version", "Rejected(4, 1)", Failure.VERSION, ::awaitingHelloAck) { it.receive(hex("050401")) },
             FailPath("HELLO_ACK: type 04", "Invalid", Failure.AUTH, ::awaitingHelloAck) {
                 it.receive(helloAck.copyOf().also { f -> f[0] = 0x04 })
             },
@@ -625,6 +673,7 @@ class PipeSecureChannelTest {
                 it.receive(lowOrder("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"))
             },
             FailPath("CONFIRM_ACK: REJECT", "Rejected(2)", Failure.AUTH, ::awaitingConfirmAck) { it.receive(hex("0502")) },
+            FailPath("CONFIRM_ACK: REJECT version", "Rejected(4, 1)", Failure.VERSION, ::awaitingConfirmAck) { it.receive(hex("050401")) },
             FailPath("CONFIRM_ACK: 18 bytes", "Invalid", Failure.AUTH, ::awaitingConfirmAck) {
                 it.receive(confirmAck.copyOf(18))
             },

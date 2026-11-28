@@ -1,7 +1,12 @@
 # Sensor viewing — design doc (DRAFT, for review)
 
-**Status:** design only. No firmware contract and no app code yet — this captures the
-direction so it can be reviewed before committing to an interface.
+**Status:** historical design record. The Sensors page has since shipped (see README, Devices ▾ →
+*Sensors*), on the firmware's `sensors json`, per-sensor `<x>read json` verbs and
+`controls json`; this page is kept for the reasoning, not as the current contract. Firmware 1.0
+points that differ from it: each `controls json` row is set with its own `cmd` (not its JSON
+`key`; a row without one is read-only), opening and closing sensors needs an admin, a refused
+command answers in text (`Error: …`), and the command path can be the phone link's console
+stream as well as the direct connection.
 
 **Goal:** view live sensor readings in the Android app over the BLE command channel, with
 **no dependency on the web server** (it isn't always running). Same principle as the Device
@@ -102,7 +107,7 @@ Proposed normalized shape:
 
 ## 4. App-side plan (when the command exists)
 
-A **Sensors page** (Device ▾ → *Sensors*) that reuses everything built for the Status page:
+A **Sensors page** (Devices ▾ → *Sensors*) that reuses everything built for the Status page:
 
 - **Off-console capture** (`sendCaptured("sensors json", tag="sensors")`) through the existing
   serial capture **queue** — coexists with the status poll without clobbering.

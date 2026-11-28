@@ -51,6 +51,7 @@ fun AutomationsScreen(vm: ConsoleViewModel, nav: HeaderNav) {
     val list by vm.automations.collectAsState()
     val busy by vm.automationsBusy.collectAsState()
     val systemOn by vm.automationsSystemOn.collectAsState()
+    val systemNeedsAdmin by vm.automationsSystemNeedsAdmin.collectAsState()
     val actionStatus by vm.automationStatus.collectAsState()
     var confirmDelete by remember { mutableStateOf<Automation?>(null) }
 
@@ -60,7 +61,9 @@ fun AutomationsScreen(vm: ConsoleViewModel, nav: HeaderNav) {
                 AppHeader(nav, busy = busy, onRefresh = { vm.loadAutomations() })
                 Spacer(Modifier.height(8.dp))
                 SectionCard("Automation system") {
-                    SwitchRow("Enabled", systemOn == true) { vm.setAutomationsSystem(it) }
+                    // `enabled` in `automation system … json` is whether the scheduler is running.
+                    if (systemNeedsAdmin) InfoRow("Scheduler running", "Needs an admin account")
+                    else SwitchRow("Scheduler running", systemOn == true) { vm.setAutomationsSystem(it) }
                 }
                 Spacer(Modifier.height(10.dp))
 

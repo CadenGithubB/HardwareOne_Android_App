@@ -32,11 +32,14 @@ class PipeTarget private constructor(val type: Int, private val bytes: ByteArray
         const val IPV4 = 1
         const val IPV6 = 2
         const val DNS = 3
+        /** The console's OPEN (no host, port 1): valid on the wire, never a relay destination. */
+        const val LOCAL = 4
 
         /**
          * Validates an OPEN's address fields exactly as the firmware encodes them: IPv4 = 4
          * network-order bytes, IPv6 = 16, DNS = 1–253 bytes of lowercase letters, digits, '-' and
-         * '.'. Returns null for anything else (the caller treats that as a protocol error).
+         * '.'. Returns null for anything else, [LOCAL] included (the console's OPEN is handled by the
+         * session before this; anything else is a protocol error).
          */
         fun fromWire(type: Int, b: ByteArray, off: Int, length: Int, port: Int): PipeTarget? {
             if (port !in 1..0xffff || off + length > b.size) return null

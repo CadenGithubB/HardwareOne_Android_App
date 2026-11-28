@@ -22,8 +22,6 @@ data class DeviceStatus(
     val mem: Mem?,
     val storage: Storage?,
     val connectivity: Connectivity?,
-    /** Set when the device returned a soft failure (e.g. {"error":"oom"}). */
-    val error: String?,
 ) {
     data class Net(
         val ssid: String,
@@ -42,12 +40,18 @@ data class DeviceStatus(
         val psramFreeKb: Int,
     )
 
+    /**
+     * Internal flash figures are null when the device had no reading (LittleFS not ready, a
+     * driver error): firmware 1.0 leaves the keys out rather than reporting 0.
+     */
     data class Storage(
-        val totalKb: Int,
-        val usedKb: Int,
-        val freeKb: Int,
+        val totalKb: Int?,
+        val usedKb: Int?,
+        val freeKb: Int?,
         val sd: Sd?,
     ) {
+        val available: Boolean get() = totalKb != null && usedKb != null && freeKb != null
+
         data class Sd(val totalMb: Int, val usedMb: Int, val freeMb: Int)
     }
 
@@ -61,6 +65,7 @@ data class DeviceStatus(
         val llm: Llm?,
     ) {
         data class EspNow(
+            /** Start at boot (`espnowAutoStart`), not the live state: that is [running]. */
             val enabled: Boolean,
             val running: Boolean,
             val mesh: Boolean,
@@ -78,6 +83,7 @@ data class DeviceStatus(
             val peer: String,
         )
 
+        /** [enabled] is start-at-boot (`mqttAutoStart`); [connected] is the live state. */
         data class Mqtt(val enabled: Boolean, val connected: Boolean, val host: String)
 
         data class Bluetooth(
@@ -115,23 +121,19 @@ data class DeviceStatus(
     }
 
     companion object {
-        /** Parse a `status json` reply. Returns null if it isn't valid JSON. */
+        /**
+         * Parse a `status json` reply. Returns null if it isn't valid JSON or is a failure: since
+         * firmware 1.0 a status the device can't build is a text `Error: …` reply (it reaches the
+         * page as the capture's failure), so a JSON error object is not a status either.
+         */
         fun parse(json: String): DeviceStatus? {
             val o = try {
                 JSONObject(json)
             } catch (_: Exception) {
                 return null
             }
-            if (o.has("error")) {
-                return DeviceStatus(
-                    // schema-shape version: firmware renamed "v" → "schema"; read either.
-                    schemaVersion = o.optInt("schema", o.optInt("v", 0)),
-                    firmware = "", board = "", resetReason = "", resetReasonCode = 0,
-                    crashCount = 0, systemTime = "", uptime = "",
-                    net = null, mem = null, storage = null, connectivity = null,
-                    error = o.optString("error"),
-                )
-            }
+            if (CommandReply.isFailure(json)) return null
+            fun optIntOrNull(obj: JSONObject, key: String): Int? = if (obj.has(key)) obj.optInt(key) else null
             return DeviceStatus(
                 schemaVersion = o.optInt("schema", o.optInt("v", 1)),
                 firmware = o.optString("fw"),
@@ -160,9 +162,9 @@ data class DeviceStatus(
                 },
                 storage = o.optJSONObject("storage")?.let { s ->
                     Storage(
-                        totalKb = s.optInt("total_kb"),
-                        usedKb = s.optInt("used_kb"),
-                        freeKb = s.optInt("free_kb"),
+                        totalKb = optIntOrNull(s, "total_kb"),
+                        usedKb = optIntOrNull(s, "used_kb"),
+                        freeKb = optIntOrNull(s, "free_kb"),
                         sd = s.optJSONObject("sd")?.let {
                             Storage.Sd(
                                 totalMb = it.optInt("total_mb"),
@@ -242,7 +244,6 @@ data class DeviceStatus(
                         },
                     )
                 },
-                error = null,
             )
         }
     }

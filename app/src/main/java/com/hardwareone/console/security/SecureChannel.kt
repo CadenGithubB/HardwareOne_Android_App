@@ -21,8 +21,12 @@ import java.security.SecureRandom
  * PSK (32 bytes) = PBKDF2-HMAC-SHA256(passphrase, salt="HW1-SC-v1", 100000 iters).
  *
  * Handshake (once per connection, before login):
- *   1. App → HELLO       = 0x01 ‖ appEphPub(32) ‖ appNonce(16)
- *   2. Dev → HELLO_ACK   = 0x02 ‖ devEphPub(32) ‖ devNonce(16)
+ *   1. App → HELLO       = 0x01 ‖ version(1) ‖ appEphPub(32) ‖ appNonce(16)          (50 B)
+ *   2. Dev → HELLO_ACK   = 0x02 ‖ version(1) ‖ devEphPub(32) ‖ devNonce(16)          (50 B; may grow:
+ *                          the first 50 bytes are read)
+ *      version is the channel version, [CHANNEL_VERSION] = 1, which keys with the label
+ *      "HW1-SC-v1": another version is refused (REJECT 0x04 from the device, a HELLO_ACK of
+ *      another version here), never read as a wrong passphrase.
  *   3. ss = X25519(appEphPriv, devEphPub)
  *   4. K = HKDF(ikm = ss‖PSK, salt = appNonce‖devNonce, info="HW1-SC-v1", L=64)
  *      K_c2d = K[0:32]   K_d2c = K[32:64]
@@ -34,6 +38,9 @@ import java.security.SecureRandom
 class SecureChannel(private val psk: ByteArray) {
 
     enum class State { NEW, AWAIT_HELLO_ACK, AWAIT_CONFIRM_ACK, ESTABLISHED, FAILED }
+
+    /** What a REJECT on an ESTABLISHED channel calls for ([establishedRejectAction]). */
+    enum class RejectAction { REHANDSHAKE, FAIL }
 
     var state: State = State.NEW
         private set
@@ -47,21 +54,38 @@ class SecureChannel(private val psk: ByteArray) {
     private var recvCounter = 0L // highest accepted device data counter
 
     /** Build the HELLO message to write to REQUEST. */
-    fun hello(): ByteArray {
-        ephPriv = X25519PrivateKeyParameters(random)
-        appNonce = ByteArray(NONCE_LEN).also { random.nextBytes(it) }
+    fun hello(): ByteArray = hello(
+        X25519PrivateKeyParameters(random),
+        ByteArray(NONCE_LEN).also { random.nextBytes(it) },
+    )
+
+    /** HELLO from a given ephemeral key and nonce (the interop vectors fix both). */
+    internal fun hello(ephemeral: X25519PrivateKeyParameters, nonce: ByteArray): ByteArray {
+        require(nonce.size == NONCE_LEN) { "the app nonce is $NONCE_LEN bytes" }
+        ephPriv = ephemeral
+        appNonce = nonce.copyOf()
         state = State.AWAIT_HELLO_ACK
-        return byteArrayOf(T_HELLO) + ephPriv.generatePublicKey().encoded + appNonce
+        return byteArrayOf(T_HELLO, CHANNEL_VERSION) + ephPriv.generatePublicKey().encoded + appNonce
     }
 
-    /** Process HELLO_ACK; returns the CONFIRM message to send, or null on failure. */
+    /** The channel version a HELLO_ACK names, or null when [msg] is not one long enough to name it. */
+    fun helloAckVersion(msg: ByteArray): Byte? =
+        if (msg.size >= 2 && msg[0] == T_HELLO_ACK) msg[1] else null
+
+    /**
+     * Process HELLO_ACK; returns the CONFIRM message to send, or null on failure (also for a
+     * HELLO_ACK of another channel version: see [helloAckVersion]). Bytes past the first
+     * [HELLO_SIZE] are a later version's additions and are ignored.
+     */
     fun onHelloAck(msg: ByteArray): ByteArray? {
-        if (state != State.AWAIT_HELLO_ACK || msg.size != 1 + 32 + NONCE_LEN || msg[0] != T_HELLO_ACK) {
+        if (state != State.AWAIT_HELLO_ACK || msg.size < HELLO_SIZE || msg[0] != T_HELLO_ACK ||
+            msg[1] != CHANNEL_VERSION
+        ) {
             state = State.FAILED
             return null
         }
-        val devPub = msg.copyOfRange(1, 33)
-        val devNonce = msg.copyOfRange(33, 33 + NONCE_LEN)
+        val devPub = msg.copyOfRange(2, 34)
+        val devNonce = msg.copyOfRange(34, 34 + NONCE_LEN)
 
         val ss = ByteArray(32)
         X25519Agreement().apply {
@@ -182,6 +206,11 @@ class SecureChannel(private val psk: ByteArray) {
         const val T_REJECT: Byte = 0x05
         const val T_DATA: Byte = 0x10
 
+        /** The channel version HELLO and HELLO_ACK carry (byte 1); version N keys with "HW1-SC-v<N>". */
+        const val CHANNEL_VERSION: Byte = 0x01
+        /** type ‖ version ‖ key(32) ‖ nonce(16): HELLO's size, and HELLO_ACK's minimum. */
+        const val HELLO_SIZE = 1 + 1 + 32 + 16
+
         // Device→app frame header: [ver][msgId lo][msgId hi][fragIdx][fragCount].
         // ver 0x01 = text reply; ver 0x02 = raw binary blob (opaque bytes, no UTF-8 decode).
         const val FRAME_VER: Byte = 0x01
@@ -189,16 +218,29 @@ class SecureChannel(private val psk: ByteArray) {
         private const val FRAME_HEADER_LEN = 5
         private const val REASM_TTL_MS = 5_000L
 
-        // SC_REJECT reason byte (payload[0]): the device is telling us why it won't open the
-        // secure channel, instead of going silent and leaving the app to time out.
+        // SC_REJECT = 0x05 ‖ reason ‖ (reason-specific bytes; a REJECT may grow at its end): the
+        // device is telling us why it won't open the secure channel, instead of going silent and
+        // leaving the app to time out. An unknown reason is a generic failure.
         const val REJECT_NO_PASSPHRASE: Byte = 0x01 // device has no `blesecret` configured
         const val REJECT_AUTH_FAILED: Byte = 0x02   // wrong passphrase, or tampering/MITM
+        const val REJECT_NO_CHANNEL: Byte = 0x03    // DATA on a renewed console session: handshake again
+        const val REJECT_VERSION: Byte = 0x04       // another channel version; + the device's version byte
         const val DIR_C2D = 0x00000000
         const val DIR_D2C = 0x00000001
         private const val NONCE_LEN = 16
         private val INFO = "HW1-SC-v1".toByteArray(Charsets.US_ASCII)
         private val CONFIRM_PT = "ok".toByteArray(Charsets.US_ASCII)
         private val PSK_SALT = "HW1-SC-v1".toByteArray(Charsets.US_ASCII)
+
+        /**
+         * A REJECT 0x03 on an established channel means the device renewed its console session
+         * and holds no channel for it (BLE_Server.cpp `bleConsoleClaimNoChannelReject`: one per
+         * session): run the handshake again. [spent] = that was already done and the new channel
+         * has not carried a message yet, so a second one fails instead of looping. Every other
+         * reason ends the link.
+         */
+        fun establishedRejectAction(reason: Byte, spent: Boolean): RejectAction =
+            if (reason == REJECT_NO_CHANNEL && !spent) RejectAction.REHANDSHAKE else RejectAction.FAIL
 
         /** PSK = PBKDF2-HMAC-SHA256(passphrase, "HW1-SC-v1", 100000) → 32 bytes. */
         fun derivePsk(passphrase: String): ByteArray {

@@ -18,7 +18,9 @@ import java.security.MessageDigest
 /**
  * HW1-PIPE-v1 fixture X3 (hardwareone-idf `tools/ble_secure/fixtures/phone_pipe_v1_passphrase.json`,
  * copied verbatim to `src/test/resources/pipe/`, SHA-256 checked below): 32 texts, each entered in the
- * Android app and typed into the P4 as `phonepipesecret <text>` over serial.
+ * Android app and typed into the P4 as `phone secret <text>` over serial (BLE_Server.cpp
+ * `phoneSecretCommand`). None of the 32 texts is a pairing code, so each is a passphrase on both
+ * sides (codes are X4's `code_vectors`).
  *
  * Every vector runs end to end:
  *  1. `text_hex` becomes the text a user would enter, through a strict UTF-8 decoder. Bytes that are
@@ -33,7 +35,7 @@ import java.security.MessageDigest
  *  3. The P4 side of the path as the fixture's `path` states it (serial reader drops CR and ends at LF,
  *     executor ends at NUL, command split and trims): the transport alters a text exactly when it holds
  *     NUL, CR or LF, and every such text is one Android refuses, which is why that refusal is
- *     load-bearing (firmware-003 §3). `p4_result` and `p4_message` are, whole, what `phonepipesecret`
+ *     load-bearing (firmware-003 §3). `p4_result` and `p4_message` are, whole, what `phone secret`
  *     gives for the modelled argument ([p4Command]), so a rejection names the first rule that argument
  *     breaks (for `interior_nul`, the 9 bytes before the NUL). An unaltered text the P4 rejects names
  *     the same rule as `android_reason`. A `set` stores the modelled argument, and `psk_hex` is
@@ -80,8 +82,8 @@ class PipeFixtureX3PassphraseTest(
 
 private const val RESOURCE = "/pipe/phone_pipe_v1_passphrase.json"
 
-/** firmware-003 §3 / firmware-004 §5 give `82608da6…0439`; this is the firmware file's full digest. */
-private const val FIRMWARE_SHA256 = "82608da63c24130a9afcefd196844ba9d33b2f9cc6a83fd50b6591cee2e40439"
+/** The firmware file's full digest (the copy with the `phone secret` command name). */
+private const val FIRMWARE_SHA256 = "b076c2e2bb9a367e306370d2b0375ae4060dd503ab22f8c527b56f088e8d7d4c"
 
 private val x3Bytes: ByteArray by lazy {
     val stream = PipeSecret::class.java.getResourceAsStream(RESOURCE)
@@ -173,7 +175,7 @@ private fun fileStatesThePathAndAssumptions() {
             "P4 serial reader (HardwareOne.cpp loop drain): every CR is dropped, LF ends the line",
             "P4 executor (System_Utils.cpp): the line becomes a C string, so it ends at the first NUL",
             "P4 command split (System_CommandLookupCore.h) and String::trim on the command and its argument",
-            "cmd_phonepipesecret: trim; \"clear\" in any case clears; empty reports status; over 128 bytes rejected; strength policy via C-locale ctype on unsigned bytes; no UTF-8 validation",
+            "phoneSecretCommand: trim; \"clear\" in any case clears; empty reports status; over 128 bytes rejected; strength policy via C-locale ctype on unsigned bytes; no UTF-8 validation",
             "PSK = PBKDF2-HMAC-SHA256(stored bytes, \"HW1-PIPE-v1\", 100000, 32)",
         ),
         x3Strings("path"),
@@ -453,7 +455,7 @@ private fun cDigit(c: Int) = c in 0x30..0x39
 private fun cPunct(c: Int) = c in 0x21..0x7e && !cUpper(c) && !cLower(c) && !cDigit(c)
 
 /**
- * `path[4]` `cmd_phonepipesecret` on an already-trimmed argument, as (`p4_result`, `p4_message`). An
+ * `path[4]` `phoneSecretCommand` on an already-trimmed argument, as (`p4_result`, `p4_message`). An
  * empty argument reports status (the fixture's message shows the generator's P4 already held a
  * secret). "clear" in any ASCII case clears. Anything else must pass [p4PolicyBreach]. Serial is
  * not a Bluetooth source, so the source check never fires on this path.
@@ -509,7 +511,7 @@ private fun describe(r: PipeSecret.Result): String = when (r) {
 
 // ---- Constants -----------------------------------------------------------------------------------
 
-private val COMMAND = "phonepipesecret".toByteArray(Charsets.US_ASCII)
+private val COMMAND = "phone secret".toByteArray(Charsets.US_ASCII)
 
 private const val SAME_SECRET = "same_secret"
 private const val ANDROID_REJECTS = "android_rejects"
@@ -519,7 +521,12 @@ private const val NOT_UTF8 = "not valid UTF-8 text"
 /** The not-UTF-8 vectors and where their first malformed sequence starts. */
 private val MALFORMED_AT = mapOf("invalid_utf8_byte" to (16 to 1))
 
-private const val P4_SET = "Pipe secret set; enter the same passphrase on Android, start the pipe and enroll"
+/**
+ * The fixture's `set` message. It is stale: the generator's text names `phone start`, which no
+ * longer exists; the current firmware (BLE_Server.cpp `phoneSecretCommand`) says "then openphone and
+ * phone pair". The fixture is pinned as delivered.
+ */
+private const val P4_SET = "Pipe secret set; enter the same passphrase on Android, then phone start and phone pair"
 private const val P4_CLEARED = "Pipe secret cleared; pipe enrollment removed"
 private const val P4_STATUS = "Phone pipe secret is SET (hidden)"
 private const val P4_REJECTED_PREFIX = "Error: pipe passphrase must "

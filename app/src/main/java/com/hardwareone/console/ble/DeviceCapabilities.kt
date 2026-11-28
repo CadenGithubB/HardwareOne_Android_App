@@ -15,7 +15,11 @@ data class DeviceFeature(
      * `Unknown command`.
      */
     val compiled: Boolean,
-    /** Running right now. Unlike [compiled] this is a runtime state the user can change. */
+    /**
+     * Set to start at boot (the feature's saved enable setting; always true for a feature with
+     * no such setting). NOT whether it is running now: a feature started by hand without saving
+     * reads false here, and one switched off at runtime still reads true until it is saved.
+     */
     val enabled: Boolean,
     /** The device permits `features <id> on|off` at runtime. */
     val toggleable: Boolean,
@@ -30,8 +34,9 @@ data class DeviceFeature(
  * what the device actually has."* Model the union, render the intersection.
  *
  * **Gate on [DeviceFeature.compiled], not [DeviceFeature.enabled].** Not-compiled means the
- * feature cannot exist without a reflash, so hiding it is correct. Not-enabled is just switched
- * off — the user may well be coming to the app to switch it on, so it must stay reachable.
+ * feature cannot exist without a reflash, so hiding it is correct. Not-enabled only means it
+ * does not start at boot — the user may well be coming to the app to start it, so it must stay
+ * reachable.
  *
  * **Absence means "assume yes".** [isCompiled] returns true for an id this device never mentioned,
  * so a firmware older than a given feature — or the window before login, when the map is null —
@@ -48,7 +53,7 @@ class DeviceCapabilities(private val byId: Map<String, DeviceFeature>) {
     /** True unless the device explicitly said this feature is absent from its build. */
     fun isCompiled(id: String): Boolean = byId[id]?.compiled ?: true
 
-    /** True when the feature is compiled AND currently running. */
+    /** True when the feature is compiled AND set to start at boot (see [DeviceFeature.enabled]). */
     fun isEnabled(id: String): Boolean = byId[id]?.let { it.compiled && it.enabled } ?: true
 
     companion object {

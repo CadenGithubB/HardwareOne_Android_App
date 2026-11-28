@@ -74,7 +74,7 @@ class PipeLog(context: Context) {
             .put("ready_ms", r.readyAt ?: JSONObject.NULL)
             .put("end_ms", r.endedAt)
             .put("end_kind", r.end.kind.name.lowercase())
-            .put("end_code", r.end.error?.code ?: JSONObject.NULL)
+            .put("end_code", r.end.code ?: JSONObject.NULL)
             .put("authenticated", r.end.authenticated)
             .put("unsettled", r.end.unsettled)
             .put("stale_callbacks", r.staleCallbacks)
@@ -110,7 +110,11 @@ class PipeLog(context: Context) {
                 .put("stale_callbacks", stats.staleCallbacks)
                 .put("retired_instance_callbacks", retiredInstanceCallbacks)
                 .put("last_end_kind", stats.lastEnd?.name?.lowercase() ?: JSONObject.NULL)
-                .put("last_end_code", stats.lastError?.code ?: JSONObject.NULL)
+                .put("last_end_code", stats.lastErrorCode ?: stats.lastError?.code ?: JSONObject.NULL)
+                .put("caps", stats.caps)
+                .put("device_caps", stats.deviceCaps)
+                .put("unknown_ops", stats.unknownOps)
+                .put("peer_unsupported", stats.peerUnsupported)
         }
     }
 }

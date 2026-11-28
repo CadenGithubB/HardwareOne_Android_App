@@ -35,12 +35,12 @@ import com.hardwareone.console.ui.theme.LocalHwColors
 import kotlin.math.roundToInt
 
 // Shared renderers for a firmware `controls json <module>` descriptor. One control per row,
-// two-way-bound to its live value; a change emits the `<key> <token>` the firmware expects
-// (case-insensitive on the device). Used by both the per-sensor Settings panel (SensorsScreen)
+// two-way-bound to its live value; a change emits the value token, which the ViewModel sends
+// after the row's `cmd` (rows without one arrive read-only). Used by both the per-sensor Settings panel (SensorsScreen)
 // and the general device-settings page (DeviceSettingsScreen), so the two never drift.
 
 /** One control entry → the right editor for its type (read-only row / toggle / select / slider /
- *  text). [onSet] receives the pre-formatted token to append after the entry's key. */
+ *  text). [onSet] receives the pre-formatted token to append after the entry's set command. */
 @Composable
 internal fun ControlEntryRow(entry: ControlEntry, onSet: (token: String) -> Unit) {
     when {
@@ -199,4 +199,7 @@ internal fun ReadingRow(label: String, value: String, indent: Dp) {
     }
 }
 
-internal fun trimFloat(f: Float): String = "%.3f".format(f).trimEnd('0').trimEnd('.')
+// Locale.US: this text is sent to the device (`fmradiotune 101.5`), whose parser takes only a
+// decimal point; the default locale would write `101,5` in much of Europe.
+internal fun trimFloat(f: Float): String =
+    String.format(java.util.Locale.US, "%.3f", f).trimEnd('0').trimEnd('.')

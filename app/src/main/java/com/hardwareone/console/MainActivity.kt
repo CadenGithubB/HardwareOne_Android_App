@@ -660,7 +660,9 @@ class MainActivity : FragmentActivity() {
                         val enDevInfo by vm.espNowDeviceInfo.collectAsState()
                         val enPaired by vm.espNowPaired.collectAsState()
                         val enMesh by vm.espNowMesh.collectAsState()
+                        val enDevices by vm.espNowDevices.collectAsState()
                         val enLoading by vm.espNowLoading.collectAsState()
+                        val enNeedsAdmin by vm.espNowNeedsAdmin.collectAsState()
                         // Load the full snapshot on open; then poll just the live bits (peers/list).
                         LaunchedEffect(Unit) {
                             repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -679,8 +681,11 @@ class MainActivity : FragmentActivity() {
                             deviceInfo = enDevInfo,
                             paired = enPaired,
                             mesh = enMesh,
+                            devices = enDevices,
                             loading = enLoading,
+                            needsAdmin = enNeedsAdmin,
                             onRefresh = vm::loadEspNow,
+                            onStart = { vm.setEspNowEnabled(true) },
                             onOpenDevice = { mac, name -> navTo(Screen.EspNowDevice(mac, name)) },
                             onOpenConfig = { navTo(Screen.EspNowConfig) },
                             onOpenBond = { vm.loadEspNowBond(); navTo(Screen.EspNowBond) },
@@ -698,6 +703,7 @@ class MainActivity : FragmentActivity() {
                         EspNowBondScreen(
                             bond = bond,
                             onSwapRoles = { vm.swapBondRoles() },
+                            onRoleAuto = { vm.setBondRoleAuto() },
                             onConnect = { bond?.peer?.let { p -> vm.bondConnect(p) } },
                             onDisconnect = { vm.bondDisconnect() },
                             onResync = { vm.bondResync() },
@@ -742,6 +748,7 @@ class MainActivity : FragmentActivity() {
                         val cMode by vm.espNowMode.collectAsState()
                         val cRole by vm.espNowMeshRole.collectAsState()
                         val cEnc by vm.espNowEnc.collectAsState()
+                        val cNeedsAdmin by vm.espNowNeedsAdmin.collectAsState()
                         // Re-read periodically so the Enabled/mode/role reflect openespnow etc. once
                         // they settle (openespnow can take a moment to initialize).
                         LaunchedEffect(Unit) {
@@ -755,6 +762,7 @@ class MainActivity : FragmentActivity() {
                             mode = cMode,
                             meshRole = cRole,
                             running = cEnc?.running == true,
+                            needsAdmin = cNeedsAdmin,
                             onSetName = vm::setEspNowName,
                             onSetFriendlyName = vm::setEspNowFriendlyName,
                             onSetRoom = vm::setEspNowRoom,
@@ -774,6 +782,11 @@ class MainActivity : FragmentActivity() {
                         val rBusy by vm.espNowRemoteBusy.collectAsState()
                         val rError by vm.espNowRemoteError.collectAsState()
                         val rResult by vm.espNowRemoteResult.collectAsState()
+                        val rLate by vm.espNowRemoteLate.collectAsState()
+                        val feedError by vm.espNowFeedError.collectAsState()
+                        val sendStatus by vm.espNowSendStatus.collectAsState()
+                        val metaStatus by vm.espNowMetaStatus.collectAsState()
+                        val bondNow by vm.espNowBond.collectAsState()
                         val fPath by vm.espNowFilesPath.collectAsState()
                         val fListing by vm.espNowFilesListing.collectAsState()
                         val fBusy by vm.espNowFilesBusy.collectAsState()
@@ -808,6 +821,9 @@ class MainActivity : FragmentActivity() {
                             remoteBusy = rBusy,
                             remoteError = rError,
                             remoteResult = rResult,
+                            remoteLate = rLate,
+                            feedError = feedError,
+                            sendStatus = sendStatus,
                             onRunCommand = { user, pass, cmd -> vm.runEspNowRemote(screen.mac, user, pass, cmd) },
                             filesPath = fPath,
                             filesListing = fListing,
@@ -818,12 +834,16 @@ class MainActivity : FragmentActivity() {
                             onBrowseFiles = { user, pass, path -> vm.browseEspNowFiles(screen.mac, user, pass, path) },
                             onOpenDir = { name -> vm.openEspNowDir(screen.mac, name) },
                             onFilesUp = { vm.espNowFilesUp(screen.mac) },
-                            onFetchFile = { name -> vm.fetchEspNowFile(screen.mac, name) },
+                            onFetchFile = { name, size -> vm.fetchEspNowFile(screen.mac, name, size) },
                             metadata = meta,
+                            metadataNotShown = enDevices?.notShown ?: 0,
+                            metaStatus = metaStatus,
                             onRefreshMeta = { vm.syncEspNowPeerMeta(screen.mac) },
                             onSaveMeta = { u, p, field, v -> vm.editEspNowPeerMeta(screen.mac, u, p, field, v) },
-                            onUnpair = { vm.unpairEspNow(screen.mac); vm.clearEspNowFeed(); navBack(); vm.refreshEspNowPeers() },
-                            onForget = { vm.forgetEspNow(screen.mac); vm.clearEspNowFeed(); navBack(); vm.refreshEspNowPeers() },
+                            isBondPartner = bondNow?.enabled == true && bondNow?.peer.equals(screen.mac, ignoreCase = true),
+                            // Leave only when the device accepted it (super admin; the verdict decides).
+                            onUnpair = { vm.unpairEspNow(screen.mac) { vm.clearEspNowFeed(); navBack() } },
+                            onRevoke = { vm.revokeEspNow(screen.mac) { vm.clearEspNowFeed(); navBack() } },
                             onBack = { vm.clearEspNowFeed(); navBack() },
                         )
                     }
@@ -856,9 +876,12 @@ class MainActivity : FragmentActivity() {
 
                     Screen.BlePipe -> {
                         val pipeState by PhonePipe.state.collectAsState()
+                        val consoleUser by vm.currentUser.collectAsState()
+                        val transport by vm.consoleTransport.collectAsState()
                         LaunchedEffect(Unit) { PhonePipe.load(this@MainActivity) }
                         PhonePipeScreen(
                             state = pipeState,
+                            consoleUser = consoleUser.takeIf { transport == com.hardwareone.console.ble.ConsoleTransport.PHONE_LINK },
                             onStart = { withPipePermissions { PhonePipe.start(this@MainActivity) } },
                             onStop = { PhonePipe.stop(this@MainActivity) },
                             onSaveSecret = { secret -> PhonePipe.saveSecret(this@MainActivity, secret) },
@@ -898,9 +921,13 @@ class MainActivity : FragmentActivity() {
                         card = activeAlert,
                         onDismiss = vm::dismissActiveNotification,
                         onOpenAll = {
+                            // The app's own notices (refusals) aren't in the alerts list.
+                            val local = vm.isLocalNotice(activeAlert)
                             vm.dismissActiveNotification()
-                            vm.markNotificationsRead()
-                            navTo(Screen.Notifications)
+                            if (!local) {
+                                vm.markNotificationsRead()
+                                navTo(Screen.Notifications)
+                            }
                         },
                         modifier = Modifier.align(Alignment.TopCenter).systemBarsPadding(),
                     )
@@ -912,15 +939,20 @@ class MainActivity : FragmentActivity() {
                 val showLogin by vm.loginDialogVisible.collectAsState()
                 if (showLogin) {
                     val savedUsername by vm.savedUsername.collectAsState()
+                    val loginNotice by vm.loginNotice.collectAsState()
+                    val lockedUntil by vm.loginLockedUntil.collectAsState()
                     LoginDialog(
                         initialUsername = savedUsername ?: "",
                         canRemember = vm.canUseCredentialStore,
-                        onDismiss = { vm.hideLoginDialog() },
+                        onDismiss = { vm.hideLoginDialog(); vm.clearLoginNotice() },
                         onSubmit = { user, pass, remember ->
+                            // Hide first: login() reopens the dialog when it refuses to send.
+                            vm.hideLoginDialog()
                             vm.login(user, pass)
                             if (remember) authAndSaveCredentials(user, pass)
-                            vm.hideLoginDialog()
                         },
+                        notice = loginNotice,
+                        lockedUntil = lockedUntil,
                     )
                 }
             }
@@ -934,7 +966,11 @@ class MainActivity : FragmentActivity() {
                         is ConnectionState.Ready -> maybeAutoLogin()
                         is ConnectionState.Disconnected, is ConnectionState.Failed ->
                             autoLoginHandled = false
-                        else -> Unit
+                        // The phone link's stream reopens signed out (a renewal, a link drop) by
+                        // way of "connecting": sign in again on the next open.
+                        else -> if (vm.consoleTransport.value == com.hardwareone.console.ble.ConsoleTransport.PHONE_LINK) {
+                            autoLoginHandled = false
+                        }
                     }
                 }
             }
@@ -972,6 +1008,8 @@ class MainActivity : FragmentActivity() {
     private fun maybeAutoLogin() {
         if (autoLoginHandled) return
         if (!vm.autoLogin.value || !vm.hasSavedCredentials.value || vm.authenticated.value) return
+        // Never retry on our own while the device's lockout runs: each attempt extends it.
+        if (vm.loginLockedOut()) return
         autoLoginHandled = true
         startBiometricLogin()
     }
@@ -1105,12 +1143,22 @@ class MainActivity : FragmentActivity() {
         navTo(Screen.BlePipe)
     }
 
-    /** If the launch carried a device address (only set when the widget showed "disconnected"),
-     *  reconnect to it. From the lock screen this runs after the unlock the system already required
-     *  to open the activity, so no sensitive action happens on a locked device. */
+    /** If the launch came from the widget while it showed "disconnected", reconnect: over the phone
+     *  link when it offers the console, else to the carried device address. From the lock screen
+     *  this runs after the unlock the system already required to open the activity, so no
+     *  sensitive action happens on a locked device. */
     private fun handleWidgetConnect(intent: Intent?) {
-        val address = intent?.getStringExtra(EXTRA_CONNECT_ADDRESS) ?: return
+        if (intent == null) return
+        val address = intent.getStringExtra(EXTRA_CONNECT_ADDRESS)
+        val wantsLink = intent.getBooleanExtra(EXTRA_CONNECT_LINK, false)
         intent.removeExtra(EXTRA_CONNECT_ADDRESS) // consume so it doesn't re-fire
+        intent.removeExtra(EXTRA_CONNECT_LINK)
+        if (address == null && !wantsLink) return
+        if (vm.linkOffersConsole()) {
+            vm.attachPhoneLink()
+            return
+        }
+        if (address == null) return
         val missing = BleManager.requiredPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
@@ -1120,6 +1168,8 @@ class MainActivity : FragmentActivity() {
     companion object {
         /** Intent extra: a device MAC the app should reconnect to (set by the widget when offline). */
         const val EXTRA_CONNECT_ADDRESS = "hw1_connect_address"
+        /** Intent extra: the widget showed "disconnected"; reconnect over the phone link if it offers the console. */
+        const val EXTRA_CONNECT_LINK = "hw1_connect_link"
         /** Intent extra: open the BLE relay pipe page (set by the pipe's notification). */
         const val EXTRA_OPEN_PIPE = "hw1_open_pipe"
     }

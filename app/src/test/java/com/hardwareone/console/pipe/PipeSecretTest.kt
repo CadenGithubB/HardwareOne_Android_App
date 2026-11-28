@@ -8,14 +8,15 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 /**
- * Pipe passphrase entry rules and PSK derivation (DECISIONS Q6 / A-7 / A-9). Expected values come
- * from the firmware, not from [PipeSecret]: the P4 stores what `phonepipesecret` leaves after
- * Arduino `String::trim` (C-locale `isspace`: 09–0D, 20), checks `length() > 128` and then
+ * Link secret entry rules and PSK derivation (DECISIONS Q6 / A-7 / A-9). Expected values come
+ * from the firmware, not from [PipeSecret]: the P4 stores what `phone secret` leaves after
+ * Arduino `String::trim` (C-locale `isspace`: 09–0D, 20), checks `length() > 128`, then stores a
+ * pairing code (BLE_PhonePairCode.h) in its canonical form and checks anything else with
  * `blePassphrasePolicyError` (length < 10, then upper, lower, digit, punctuation via C-locale
- * ctype) over raw bytes (Bluetooth.cpp `cmd_phonepipesecret`). Android additionally refuses what
+ * ctype) over raw bytes (BLE_Server.cpp `phoneSecretCommand`). Android additionally refuses what
  * the serial console cannot carry (NUL, CR, LF) and text that is not valid UTF-16. Every expected
  * byte string below was encoded independently of the implementation and is asserted as hex.
- * The PSK comes from tools/ble_secure/fixtures/phone_secure_channel_v1_vectors.json.
+ * The PSK comes from tools/ble_secure/fixtures/phone_secure_channel_v1_pipe_v2_vectors.json.
  */
 class PipeSecretTest {
 
@@ -324,6 +325,43 @@ class PipeSecretTest {
             fail("expected Invalid, got ${r.bytes.size} bytes: ${toHex(r.bytes)}")
             ""
         }
+    }
+
+    // ---- Pairing codes ----------------------------------------------------------------------------
+
+    /** A code in any spelling the device accepts is stored canonical (16 uppercase symbols) and tagged CODE. */
+    @Test
+    fun pairingCodesAreCanonicalisedBeforeDerivation() {
+        val canonical = PipePairCode.fromValues(IntArray(15) { (it * 7 + 3) % 32 })
+        val display = PipePairCode.display(canonical.toByteArray())
+        for (typed in listOf(canonical, display, display.lowercase(), " $display\t", display.replace("-", " "), "$display\n", "\r\n$display\r\n")) {
+            val ok = PipeSecret.normalize(typed) as? PipeSecret.Result.Ok ?: throw AssertionError("refused: '$typed'")
+            assertEquals(typed, PipeSecret.Kind.CODE, ok.kind)
+            assertEquals(typed, canonical, String(ok.bytes, Charsets.US_ASCII))
+            assertEquals(PipeSecret.Kind.CODE, PipeSecret.kindOf(ok.bytes))
+        }
+        // I/L read as 1 and O as 0, exactly as on the device.
+        val withOne = PipePairCode.fromValues(IntArray(15) { 1 })
+        val ok = PipeSecret.normalize(withOne.replace('1', 'l')) as PipeSecret.Result.Ok
+        assertEquals(withOne, String(ok.bytes))
+    }
+
+    /** A passphrase is stored as typed and tagged PASSPHRASE; a code-shaped typo gets a code hint. */
+    @Test
+    fun passphrasesStayPassphrasesAndCodeTyposSayWhy() {
+        val ok = PipeSecret.normalize(FIXTURE_PASSPHRASE) as PipeSecret.Result.Ok
+        assertEquals(PipeSecret.Kind.PASSPHRASE, ok.kind)
+        assertEquals(PipeSecret.Kind.PASSPHRASE, PipeSecret.kindOf(ok.bytes))
+        val canonical = PipePairCode.fromValues(IntArray(15) { it })
+        val typo = canonical.dropLast(1) + if (canonical.last() == '0') "1" else "0"
+        val reason = invalid(typo)
+        assertTrue(reason, reason.startsWith("That pairing code has a typo"))
+        assertFalse("the reason never quotes the input", reason.contains(typo))
+        // More than 128 bytes after the trim is never a code (the device checks length first).
+        val padded = canonical.toCharArray().joinToString(" ".repeat(8))
+        assertTrue(padded.length > 128)
+        assertTrue(PipePairCode.isCode(padded.toByteArray()))
+        assertFalse(PipeSecret.normalize(padded).let { it is PipeSecret.Result.Ok && it.kind == PipeSecret.Kind.CODE })
     }
 
     private fun assertTooLong(text: String) = assertEquals(LONG_REASON, invalid(text))

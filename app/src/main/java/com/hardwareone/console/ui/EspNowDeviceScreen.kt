@@ -55,7 +55,10 @@ import com.hardwareone.console.ui.theme.LocalHwColors
  *  - **Command** — run any CLI command on the peer (`espnowremote`), result matched by reqId.
  *  - **Files** — browse the peer's filesystem (`espnowremote … files json`), rendered with the same
  *    rows as the local Files page (identical JSON, same builder on the peer).
- *  - **Manage** — unpair / forget.
+ *  - **Info** — the peer's metadata and state; edit it on the peer (`espnowremote json … <setter>`).
+ *  - **Manage** — unpair (the full teardown) / revoke.
+ * Everything but Messages rides the `espnowmessages` feed, which needs an admin: a refused feed is
+ * shown above the tabs.
  */
 @Composable
 fun EspNowDeviceScreen(
@@ -67,7 +70,10 @@ fun EspNowDeviceScreen(
     remoteBusy: Boolean,
     remoteError: String?,
     remoteResult: String?,
+    remoteLate: Boolean,
     onRunCommand: (user: String, pass: String, command: String) -> Unit,
+    feedError: String?,
+    sendStatus: String?,
     filesPath: String,
     filesListing: com.hardwareone.console.ble.FileListing?,
     filesBusy: Boolean,
@@ -77,12 +83,15 @@ fun EspNowDeviceScreen(
     onBrowseFiles: (user: String, pass: String, path: String) -> Unit,
     onOpenDir: (name: String) -> Unit,
     onFilesUp: () -> Unit,
-    onFetchFile: (name: String) -> Unit,
+    onFetchFile: (name: String, sizeBytes: Long?) -> Unit,
     metadata: com.hardwareone.console.ble.EspNowMeshDevices.Device?,
+    metadataNotShown: Int,
+    metaStatus: String?,
     onRefreshMeta: () -> Unit,
     onSaveMeta: (user: String, pass: String, field: String, value: String) -> Unit,
+    isBondPartner: Boolean,
     onUnpair: () -> Unit,
-    onForget: () -> Unit,
+    onRevoke: () -> Unit,
     onBack: () -> Unit,
 ) {
     val hw = LocalHwColors.current
@@ -133,12 +142,20 @@ fun EspNowDeviceScreen(
                     TabSeg("Manage", tab == 4) { tab = 4 }
                 }
 
+                feedError?.let {
+                    Text(
+                        "Messages and remote results cannot be read: $it",
+                        color = hw.danger, style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
+
                 when (tab) {
-                    0 -> MessagesTab(feed, onSend)
-                    1 -> CommandTab(encrypted, remoteBusy, remoteError, remoteResult, onRunCommand)
+                    0 -> MessagesTab(feed, sendStatus, onSend)
+                    1 -> CommandTab(encrypted, remoteBusy, remoteError, remoteResult, remoteLate, onRunCommand)
                     2 -> FilesTab(encrypted, filesPath, filesListing, filesBusy, filesError, fetchBusy, fetchStatus, onBrowseFiles, onOpenDir, onFilesUp, onFetchFile)
-                    3 -> InfoTab(mac, encrypted, metadata, onRefreshMeta, onSaveMeta)
-                    else -> ManageTab(mac, encrypted, onUnpair, onForget)
+                    3 -> InfoTab(mac, encrypted, metadata, metadataNotShown, metaStatus, onRefreshMeta, onSaveMeta)
+                    else -> ManageTab(mac, encrypted, isBondPartner, onUnpair, onRevoke)
                 }
             }
         }
@@ -166,7 +183,7 @@ private fun TabSeg(label: String, selected: Boolean, modifier: Modifier = Modifi
 }
 
 @Composable
-private fun MessagesTab(feed: List<EspNowChatLine>, onSend: (String) -> Unit) {
+private fun MessagesTab(feed: List<EspNowChatLine>, sendStatus: String?, onSend: (String) -> Unit) {
     val hw = LocalHwColors.current
     var input by rememberSaveable { mutableStateOf("") }
     Column(modifier = Modifier.fillMaxWidth().fillMaxSize()) {
@@ -216,6 +233,15 @@ private fun MessagesTab(feed: List<EspNowChatLine>, onSend: (String) -> Unit) {
                 text = "Send",
             )
         }
+        // The send's own verdict (espnowsend json): a refusal, or "queued" while the session opens.
+        sendStatus?.let {
+            Text(
+                it,
+                color = if (it.startsWith("Queued")) hw.muted else hw.danger,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+        }
     }
 }
 
@@ -225,6 +251,7 @@ private fun CommandTab(
     busy: Boolean,
     error: String?,
     result: String?,
+    late: Boolean,
     onRun: (String, String, String) -> Unit,
 ) {
     val hw = LocalHwColors.current
@@ -250,6 +277,10 @@ private fun CommandTab(
             colors = fieldColors(), modifier = Modifier.fillMaxWidth())
         OutlinedTextField(cmd, { cmd = it }, singleLine = true, shape = RoundedCornerShape(14.dp),
             placeholder = { Text("command, e.g. status json") }, colors = fieldColors(), modifier = Modifier.fillMaxWidth())
+        Text(
+            "Sent to the peer exactly as typed. User name + password + command: at most 214 bytes.",
+            color = hw.muted, style = MaterialTheme.typography.labelSmall,
+        )
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             PrimaryButton(
                 onClick = { if (cmd.isNotBlank()) onRun(user.trim(), pass, cmd.trim()) },
@@ -261,7 +292,8 @@ private fun CommandTab(
         error?.let { Text(it, color = hw.danger, style = MaterialTheme.typography.bodyMedium) }
         result?.let {
             val shown = remember(it) { prettyCommandResult(it) }
-            SectionCard("Result") {
+            // A late result arrived after the device had reported "No result" / "No answer".
+            SectionCard(if (late) "Result (late)" else "Result") {
                 Text(shown, color = hw.onGradient, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
             }
         }
@@ -297,7 +329,7 @@ private fun FilesTab(
     onBrowse: (user: String, pass: String, path: String) -> Unit,
     onOpenDir: (name: String) -> Unit,
     onUp: () -> Unit,
-    onFetch: (name: String) -> Unit,
+    onFetch: (name: String, sizeBytes: Long?) -> Unit,
 ) {
     val hw = LocalHwColors.current
     var user by rememberSaveable { mutableStateOf("") }
@@ -336,8 +368,8 @@ private fun FilesTab(
             Text(path, color = hw.muted, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
             error?.let { Text(it, color = hw.danger, style = MaterialTheme.typography.bodyMedium) }
             fetchStatus?.let {
-                val isError = it.startsWith("Error", ignoreCase = true) || it.startsWith("Failed") ||
-                    it.startsWith("Timed out") || it.startsWith("No completion") || it.startsWith("Bad reply")
+                val isError = listOf("Error", "Failed", "No result", "No answer", "Busy", "Refused", "Unknown")
+                    .any { lead -> it.startsWith(lead, ignoreCase = true) }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (fetchBusy) Spinner()
                     Text(it, color = if (isError) hw.danger else hw.muted, style = MaterialTheme.typography.labelMedium)
@@ -351,7 +383,9 @@ private fun FilesTab(
                 items(entries) { e ->
                     // Files get a "Download" action in the same ⋮ menu as local files → espnowfetch
                     // onto the gateway device. Always present for files (the VM serializes fetches).
-                    val fetch: (() -> Unit)? = if (e.isDir) null else ({ onFetch(e.name) })
+                    val fetch: (() -> Unit)? = if (e.isDir) null else ({
+                        onFetch(e.name, com.hardwareone.console.ble.EspNowRemote.sizeBytes(e.sizeLabel))
+                    })
                     FileRow(
                         entry = e,
                         onOpen = { if (e.isDir) onOpenDir(e.name) },
@@ -370,6 +404,8 @@ private fun InfoTab(
     mac: String,
     encrypted: Boolean,
     meta: com.hardwareone.console.ble.EspNowMeshDevices.Device?,
+    notShown: Int,
+    status: String?,
     onRefresh: () -> Unit,
     onSaveMeta: (user: String, pass: String, field: String, value: String) -> Unit,
 ) {
@@ -390,8 +426,12 @@ private fun InfoTab(
         if (!editing) {
             if (meta == null) {
                 Text(
-                    text = "No metadata yet — it's pulled from the peer on open. If it stays empty, the " +
-                        "peer may be offline; tap Sync to request a fresh push.",
+                    text = if (notShown > 0) {
+                        "This device was not in the gateway's reply ($notShown devices did not fit). Tap Sync to try again."
+                    } else {
+                        "No metadata yet — it's pulled from the peer on open. If it stays empty, the " +
+                            "peer may be offline; tap Sync to request a fresh push."
+                    },
                     color = hw.muted,
                     style = MaterialTheme.typography.bodyMedium,
                 )
@@ -402,11 +442,15 @@ private fun InfoTab(
                     if (meta.room.isNotEmpty()) InfoRow("Room", meta.room) // raw value; empty room → no row (matches config page)
                     if (meta.zone.isNotEmpty()) InfoRow("Zone", meta.zone)
                     if (meta.tags.isNotEmpty()) InfoRow("Tags", meta.tags)
+                    // Announced by the peer but not accepted on this gateway (room/tag commands skip it).
+                    if (meta.pendingRoom.isNotEmpty()) InfoRow("Room (pending)", meta.pendingRoom)
+                    if (meta.pendingTags.isNotEmpty()) InfoRow("Tags (pending)", meta.pendingTags)
                     InfoRow("Stationary", yn(meta.stationary))
                     InfoRow("MAC", mac)
                 }
                 SectionCard("Status") {
-                    InfoRow("Online", yn(meta.online))
+                    // online = two-way link + session (commands work); connecting = heard, not yet.
+                    InfoRow("State", meta.state.label)
                     if (meta.lastSeenSec > 0) InfoRow("Last seen", "${meta.lastSeenSec}s ago")
                     if (meta.source.isNotEmpty()) InfoRow("Source", meta.source)
                 }
@@ -433,32 +477,71 @@ private fun InfoTab(
                 EditRow("Tags", meta?.tags ?: "") { onSaveMeta(user.trim(), pass, "tags", it) }
                 SwitchRow("Stationary", meta?.stationary == true) { onSaveMeta(user.trim(), pass, "stationary", if (it) "1" else "0") }
             }
+            status?.let {
+                Text(
+                    it,
+                    color = if (it.startsWith("Error")) hw.danger else hw.muted,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
             Text(
-                "Each Save runs the setter on the peer, then re-reads its metadata after ~1.5s.",
+                "Each Save runs the setter on the peer and shows its reply; a saved value is then re-read from the peer.",
                 color = hw.muted, style = MaterialTheme.typography.labelSmall,
             )
         }
     }
 }
 
+/**
+ * Unpair is the full teardown since firmware 1.0 (crypto identity, bond caches, master pin, sensor
+ * leases) and ends a bond with this device; revoke also refuses the device until unrevoked. Both
+ * need a super admin, so each asks first and leaves the screen only when the device agreed.
+ */
 @Composable
-private fun ManageTab(mac: String, encrypted: Boolean, onUnpair: () -> Unit, onForget: () -> Unit) {
+private fun ManageTab(mac: String, encrypted: Boolean, isBondPartner: Boolean, onUnpair: () -> Unit, onRevoke: () -> Unit) {
     val hw = LocalHwColors.current
+    var confirm by remember { mutableStateOf<String?>(null) }
     Column(
         modifier = Modifier.fillMaxWidth().fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         SectionCard("Device") {
             InfoRow("MAC", mac)
-            InfoRow("Encrypted", yn(encrypted))
+            InfoRow("Encryption", if (encrypted) "on" else "off")
+            if (isBondPartner) InfoRow("Bond", "this is the bond partner")
         }
-        TextButton(onClick = onUnpair) { Text("Unpair device", color = hw.danger) }
-        TextButton(onClick = onForget) { Text("Forget crypto identity", color = hw.danger) }
+        TextButton(onClick = { confirm = "unpair" }) { Text("Unpair device", color = hw.danger) }
+        TextButton(onClick = { confirm = "revoke" }) { Text("Revoke device", color = hw.danger) }
         Text(
-            text = "Unpair removes the device from this gateway's peer list. Forget also clears its " +
-                "stored crypto identity (re-pair securely to talk again).",
+            text = "Unpair removes the device and everything this gateway stored about it" +
+                (if (isBondPartner) ", and ends the bond with it" else " (a bond with it ends too)") +
+                "; pair again to talk to it. Revoke also refuses it, even by its key, until " +
+                "'espnowunrevoke'. Both need a super admin account.",
             color = hw.muted,
             style = MaterialTheme.typography.labelSmall,
+        )
+    }
+    confirm?.let { what ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirm = null },
+            title = { Text(if (what == "unpair") "Unpair device?" else "Revoke device?") },
+            text = {
+                Text(
+                    if (what == "unpair") {
+                        "This removes $mac and what this gateway stored about it" +
+                            (if (isBondPartner) ". It is the bond partner: the bond ends." else ". A bond with it ends too.")
+                    } else {
+                        "This unpairs $mac and refuses it until 'espnowunrevoke'. Afterwards change the passphrase " +
+                            "of every mesh it knew, on every remaining device."
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { confirm = null; if (what == "unpair") onUnpair() else onRevoke() }) {
+                    Text(if (what == "unpair") "Unpair" else "Revoke", color = hw.danger)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
         )
     }
 }
@@ -495,15 +578,10 @@ private fun ChatBubble(line: EspNowChatLine) {
             }
             Text(line.text, color = hw.onGradient, style = MaterialTheme.typography.bodyMedium)
             if (line.outgoing && line.state >= 0) {
-                val label = when (line.state) {
-                    1 -> "delivered"
-                    2 -> "no ack"
-                    3 -> "failed"
-                    else -> "sending…"
-                }
+                val (label, failed) = EspNowChatLine.stateLabel(line.state, line.reason)
                 Text(
                     text = label,
-                    color = if (line.state == 2 || line.state == 3) hw.danger else hw.muted,
+                    color = if (failed) hw.danger else hw.muted,
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.align(Alignment.End),
                 )

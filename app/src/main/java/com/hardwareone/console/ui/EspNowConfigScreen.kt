@@ -47,9 +47,9 @@ import com.hardwareone.console.ble.EspNowMode
 import com.hardwareone.console.ui.theme.LocalHwColors
 
 /**
- * Config for THIS (gateway) device's ESP-NOW: enable/disable, mode, mesh role, and identity
+ * Config for THIS (gateway) device's ESP-NOW: start/stop, mode, mesh role, and identity
  * metadata. Reached by tapping the "This device" card on the ESP-NOW page. Setters are text
- * commands; the page re-reads after each.
+ * commands whose refusal is shown on the banner; the page re-reads after each.
  */
 @Composable
 fun EspNowConfigScreen(
@@ -57,6 +57,8 @@ fun EspNowConfigScreen(
     mode: EspNowMode?,
     meshRole: EspNowMeshRole?,
     running: Boolean,
+    /** The device refused this account the ESP-NOW state reads: [running] is not known. */
+    needsAdmin: Boolean = false,
     onSetName: (String) -> Unit,
     onSetFriendlyName: (String) -> Unit,
     onSetRoom: (String) -> Unit,
@@ -86,8 +88,11 @@ fun EspNowConfigScreen(
                 ) {
                     SectionCard("ESP-NOW") {
                         // Reflect the RUNNING state (espnowencstatus.running), since the toggle does
-                        // openespnow/closeespnow — not the persistent espnowmode.enabled boot setting.
-                        SwitchRow("Enabled", running) { onSetEnabled(it) }
+                        // openespnow/closeespnow. espnowmode.enabled is the start-at-boot setting.
+                        // A non-admin is refused that read: say so rather than show a false "off".
+                        if (needsAdmin) InfoRow("Running", "Needs an admin account")
+                        else SwitchRow("Running", running) { onSetEnabled(it) }
+                        if (mode != null && mode.error == null) InfoRow("Starts at boot", yn(mode.enabled))
                         Spacer(Modifier.height(4.dp))
                         Text("Mode", color = hw.muted, style = MaterialTheme.typography.labelMedium)
                         ChipRow(listOf("direct", "mesh"), mode?.mode ?: "") { onSetMode(it) }
@@ -97,7 +102,20 @@ fun EspNowConfigScreen(
                     }
 
                     SectionCard("Identity") {
+                        // `devicename`: one name for ESP-NOW, Bluetooth and the Wi-Fi hostname.
+                        if (info != null && info.error == null && (!info.deviceNameSet || !info.nameValid)) {
+                            Text(
+                                if (!info.deviceNameSet) "No device name is set: ESP-NOW does not start without one."
+                                else "The saved device name breaks the naming rule; set a new one.",
+                                color = hw.danger, style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
                         EditRow("Name", info?.name ?: "", onSave = { if (it.isNotBlank()) onSetName(it) })
+                        Text(
+                            "Name: 1-31 letters, digits and '-' (no spaces), not starting or ending with '-'. " +
+                                "It is also the Bluetooth name and Wi-Fi hostname.",
+                            color = hw.muted, style = MaterialTheme.typography.labelSmall,
+                        )
                         EditRow("Friendly name", info?.friendlyName ?: "", onSave = onSetFriendlyName)
                         EditRow("Room", info?.room ?: "", onSave = onSetRoom)
                         EditRow("Zone", info?.zone ?: "", onSave = onSetZone)

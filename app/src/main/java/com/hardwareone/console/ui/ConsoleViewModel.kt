@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.hardwareone.console.ble.BleManager
 import com.hardwareone.console.ble.BleMessage
 import com.hardwareone.console.ble.ChatMessage
+import com.hardwareone.console.ble.CommandReply
 import com.hardwareone.console.ble.CameraStatus
 import com.hardwareone.console.ble.ConnectionState
 import com.hardwareone.console.ble.DeviceNotification
@@ -51,16 +52,33 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     private val channelSecret = SecretBox(app, alias = "hw_channel_key", prefsName = "hw_channel_prefs")
 
     val connectionState: StateFlow<ConnectionState> = ble.state
+    /** Which link the console is on: direct, or the phone link's console stream. */
+    val consoleTransport: StateFlow<com.hardwareone.console.ble.ConsoleTransport> = ble.transport
     val scanResults: StateFlow<List<DiscoveredDevice>> = ble.scanResults
     val authenticated: StateFlow<Boolean> = ble.authenticated
     val bleTraffic: StateFlow<com.hardwareone.console.ble.BleTraffic> = ble.traffic
 
-    /** Username of the active session (shown in the status chip), or null when not logged in. */
+    /** Username of the active session for the status chip (with "(admin)" for an admin), or null when not logged in. */
     private val _currentUser = MutableStateFlow<String?>(null)
     val currentUser: StateFlow<String?> = _currentUser.asStateFlow()
 
     /** Last username we attempted to log in with; committed to [_currentUser] on auth success. */
     private var pendingUser: String? = null
+
+    /**
+     * The signed-in account's role as the device's login reply named it: "admin" or "user"
+     * (null when signed out). The reply only marks admins, so a super admin reads as "admin"
+     * and a guest as "user"; the device still refuses per command, see [noteRefusal].
+     */
+    val sessionRole: StateFlow<String?> = ble.sessionRole
+
+    /** What the login dialog should say about the last sign-in attempt (failed, locked out, expired). */
+    private val _loginNotice = MutableStateFlow<String?>(null)
+    val loginNotice: StateFlow<String?> = _loginNotice.asStateFlow()
+
+    /** While the device's login lockout runs (elapsedRealtime ms), sign-in is not attempted. */
+    private val _loginLockedUntil = MutableStateFlow(0L)
+    val loginLockedUntil: StateFlow<Long> = _loginLockedUntil.asStateFlow()
     val deviceInfo: StateFlow<com.hardwareone.console.ble.DeviceInfo?> = ble.deviceInfo
     /** Secure-handshake failure reason for the Devices-page dialog (null = nothing to show). */
     val secureFailure: StateFlow<String?> = ble.secureFailure
@@ -104,8 +122,12 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     private val _llmUnloading = MutableStateFlow(false)
     val llmUnloading: StateFlow<Boolean> = _llmUnloading.asStateFlow()
 
-    private val _llmModels = MutableStateFlow<List<String>>(emptyList())
-    val llmModels: StateFlow<List<String>> = _llmModels.asStateFlow()
+    private val _llmModels = MutableStateFlow<List<com.hardwareone.console.ble.LlmModel>>(emptyList())
+    val llmModels: StateFlow<List<com.hardwareone.console.ble.LlmModel>> = _llmModels.asStateFlow()
+
+    // What `llmstatus` may call the model being loaded: it reports the model's file name, which
+    // can be the id, its last path segment, or (for a registry entry) the name.
+    private var llmLoadingKeys: Set<String> = emptySet()
 
     private val _llmMessages = MutableStateFlow<List<com.hardwareone.console.ble.ChatMessage>>(emptyList())
     val llmMessages: StateFlow<List<com.hardwareone.console.ble.ChatMessage>> = _llmMessages.asStateFlow()
@@ -273,8 +295,26 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     val espNowRemoteError: StateFlow<String?> = _espNowRemoteError.asStateFlow()
     private val _espNowRemoteResult = MutableStateFlow<String?>(null)
     val espNowRemoteResult: StateFlow<String?> = _espNowRemoteResult.asStateFlow()
+    /** The shown result came after the firmware had already reported No result / No answer. */
+    private val _espNowRemoteLate = MutableStateFlow(false)
+    val espNowRemoteLate: StateFlow<Boolean> = _espNowRemoteLate.asStateFlow()
     private var espNowRemoteReqId = 0L
     private var espNowRemoteLastProgressMs = 0L
+
+    // The feed itself was refused (`espnowmessages` is admin-only since firmware 1.0): polling
+    // stops and the device screen says why, since results, files and fetch all ride the feed.
+    private val _espNowFeedError = MutableStateFlow<String?>(null)
+    val espNowFeedError: StateFlow<String?> = _espNowFeedError.asStateFlow()
+
+    // Chat send verdict (`espnowsend json`): a refusal, or "queued" while the session opens.
+    private val _espNowSendStatus = MutableStateFlow<String?>(null)
+    val espNowSendStatus: StateFlow<String?> = _espNowSendStatus.asStateFlow()
+
+    // Info tab: a metadata setter run on the peer (`espnowremote json … <setter>`), followed by reqId.
+    private val _espNowMetaStatus = MutableStateFlow<String?>(null)
+    val espNowMetaStatus: StateFlow<String?> = _espNowMetaStatus.asStateFlow()
+    private var espNowMetaReqId = 0L
+    private var espNowMetaMac = ""
 
     // --- ESP-NOW remote file browser (peer's files via `espnowremote <mac> <user> <pass> files json`) ---
     // The peer runs the SAME `files json` builder as local, so the result parses with the local
@@ -289,18 +329,22 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     private val _espNowFilesError = MutableStateFlow<String?>(null)
     val espNowFilesError: StateFlow<String?> = _espNowFilesError.asStateFlow()
     private var espNowFilesReqId = 0L
+    private var espNowFilesLastProgressMs = 0L
     private var espNowFilesUser = ""
     private var espNowFilesPass = ""
 
-    // Fetch a peer file onto THIS (gateway) device (`espnowfetch`). The transfer lands at
-    // /espnow/received/<peerMacToken>/<name>. Completion is the terminal type:4 (recv-success) /
-    // type:5 (recv-failed) feed record — NOT reqId-matched, so we correlate by peer + filename.
+    // Fetch a peer file onto THIS (gateway) device (`espnowfetch json`). The transfer lands at
+    // /espnow/received/<peerMacToken>/<name>. Completion is the result row of the fetch's reqId
+    // (`Stored on …` / `Error: … not stored …` / `Unknown: …`, or an outcome row); the local
+    // type:4/5 receive event (reqId 0, matched by file name) is a second signal.
     private val _espNowFetchBusy = MutableStateFlow(false)
     val espNowFetchBusy: StateFlow<Boolean> = _espNowFetchBusy.asStateFlow()
     private val _espNowFetchStatus = MutableStateFlow<String?>(null)
     val espNowFetchStatus: StateFlow<String?> = _espNowFetchStatus.asStateFlow()
-    private var espNowFetchTarget = ""   // basename we're waiting for a type:4/5 event about
+    private var espNowFetchTarget = ""   // basename, for the local type:4/5 receive event
     private var espNowFetchMac = ""
+    private var espNowFetchReqId = 0L    // stays set until the next fetch so a late result still lands
+    private var espNowFetchEpoch = 0L    // bumped per fetch; invalidates a previous fetch's deadline
 
     // --- Maps page (map/maplist JSON + waypoint/gpstrack text verbs + .hwmap fetch/render) ---
     private val _mapInfo = MutableStateFlow<com.hardwareone.console.ble.MapInfo?>(null)
@@ -451,9 +495,12 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     init {
         viewModelScope.launch {
             ble.incoming.collect {
-                noteUnsupportedCommand(it)
                 append(LogEntry(it.trimEnd('\n'), LogEntry.Kind.INCOMING))
             }
+        }
+        // A request answered `err unknown_command` for its own verb: this build lacks it.
+        viewModelScope.launch {
+            ble.unsupportedVerbs.collect { noteUnsupportedVerb(it) }
         }
         viewModelScope.launch {
             ble.notifications.collect { card ->
@@ -475,7 +522,12 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         // authenticated flips true, clear it on logout/disconnect.
         viewModelScope.launch {
             ble.authenticated.collect { authed ->
-                _currentUser.value = if (authed) pendingUser else null
+                resetRoleRefusals() // signed in or out: a new session for the role-gated reads
+                // The role is set before `authenticated` flips (same login line), so it is current here.
+                _currentUser.value = if (authed) {
+                    pendingUser?.let { if (ble.sessionRole.value == "admin") "$it (admin)" else it }
+                } else null
+                if (authed) _loginNotice.value = null
                 // Cards passed the *logged-in user's* filters on the device, so they must not
                 // outlive that session. This covers disconnect too: every close path clears
                 // `authenticated`.
@@ -484,9 +536,45 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                 // this build actually contains.
                 if (authed) loadCapabilities()
                 if (authed) refreshBattery() // battery may need auth — fetch right after login
+                if (authed) checkReplyFormat()
                 if (authed && otaAwaitingReturn && connectionState.value is ConnectionState.Ready) {
                     requestOtaMonitor()
                 }
+            }
+        }
+        // Signing in again as another account changes the role without `authenticated` moving.
+        viewModelScope.launch {
+            var lastRole: String? = null
+            ble.sessionRole.collect { role -> if (role != lastRole) { lastRole = role; resetRoleRefusals() } }
+        }
+        // Sign-in problems the device reported, for the login dialog. Session expiry reopens the
+        // dialog; a lockout blocks further attempts (auto-login included) until it runs out.
+        viewModelScope.launch {
+            ble.authNotice.collect { n ->
+                if (n == null) return@collect
+                when (n.kind) {
+                    CommandReply.AuthEvent.AUTH_FAILED ->
+                        _loginNotice.value = "Sign-in failed: the username or password is wrong."
+                    CommandReply.AuthEvent.LOCKED_OUT -> {
+                        val secs = Regex("""Retry in (\d+) seconds""").find(n.line)
+                            ?.groupValues?.get(1)?.toLongOrNull() ?: 60L
+                        _loginLockedUntil.value = android.os.SystemClock.elapsedRealtime() + secs * 1000
+                        _loginNotice.value = "Too many failed sign-ins. The device accepts a new " +
+                            "attempt in $secs seconds."
+                    }
+                    CommandReply.AuthEvent.SESSION_EXPIRED ->
+                        _loginNotice.value = "Your session expired. Sign in again to continue."
+                    // Not a wrong password: the account store could not be read, the connection
+                    // changed during the login, or another refusal. The device's line says which.
+                    CommandReply.AuthEvent.LOGIN_UNAVAILABLE ->
+                        _loginNotice.value = "Sign-in did not complete: " +
+                            (CommandReply.failureReason(n.line.removePrefix("[ble]").trim())
+                                .ifEmpty { "the device could not check the password just now. Try again." })
+                    else -> Unit
+                }
+                append(LogEntry(_loginNotice.value ?: n.line, LogEntry.Kind.ERROR))
+                _loginDialogVisible.value = true
+                ble.clearAuthNotice()
             }
         }
         // Fetch battery the instant a device is Ready (no auth) so it's there on connect, not
@@ -510,6 +598,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                     // of the app — the next one may be a different board.
                     _unsupportedCommands.value = emptySet()
                     _capabilities.value = null
+                    replyFormatChecked = false
+                    resetRoleRefusals()
                     _filesBusy.value = false
                     if (writeOwner != WriteOwner.FILE_BROWSER && writeBytes != null) {
                         failOta("Bluetooth disconnected while the OTA package was being staged. Reconnect and restart the upload.")
@@ -555,8 +645,13 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         }
         // Route captured (off-console) command replies to their pages.
         viewModelScope.launch {
-            ble.captures.collect { capture ->
-                val tag = capture.tag
+            ble.captures.collect { raw ->
+                val tag = raw.tag
+                // A text refusal (Error:/Usage:/Unknown command:) arrives as `failure`. Note it once,
+                // then hand the page a timed-out capture so every handler unwinds the way it already
+                // does for silence; pages that name a reason read it via [failureOr].
+                val capture = noteCaptureOutcome(raw)
+                activeBinary = raw.binary
                 // A single malformed/mis-routed reply must never crash the collector — that would
                 // silently kill ALL capture routing (every page goes dead). Isolate each handler.
                 try {
@@ -571,9 +666,13 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                             if (!capture.timedOut) {
                                 com.hardwareone.console.ble.HealthStatus.parse(capture.text)
                                     ?.let { _healthStatus.value = it }
+                            } else if (activeFailure != null && _healthStatus.value == null) {
+                                _healthError.value = activeFailure
                             }
                         }
                         tag == TAG_HEALTH_READ -> onHealthReadCapture(capture.text, capture.timedOut)
+                        tag.startsWith(TAG_HEALTH_FIND) ->
+                            onHealthFindCapture(tag.removePrefix(TAG_HEALTH_FIND), capture.text, capture.timedOut)
                         tag == TAG_FEATURES -> {
                             // A device too old to have the registry just leaves this null, and
                             // every gate stays permissive — the reactive layer still covers it.
@@ -590,6 +689,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                                 }
                             }
                         }
+                        tag == TAG_VERSIONS -> onVersionsCapture(capture.text, capture.timedOut)
                         tag == TAG_MEMREPORT -> { if (!capture.timedOut) com.hardwareone.console.ble.MemReport.parse(capture.text)?.let { _memReport.value = it } }
                         tag == TAG_FSUSAGE -> { if (!capture.timedOut) com.hardwareone.console.ble.FsUsage.parse(capture.text)?.let { _fsUsage.value = it } }
                         tag == TAG_PERFTOP -> { if (!capture.timedOut) com.hardwareone.console.ble.PerfTop.parse(capture.text)?.let { _perfTop.value = it } }
@@ -613,16 +713,24 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                         tag == TAG_EN_MESH -> { _espNowLoading.value = false; if (!capture.timedOut) com.hardwareone.console.ble.EspNowMeshStatus.parse(capture.text)?.let { _espNowMesh.value = it } }
                         tag == TAG_EN_DEVICES -> { if (!capture.timedOut) com.hardwareone.console.ble.EspNowMeshDevices.parse(capture.text)?.let { _espNowDevices.value = it } }
                         tag == TAG_EN_BOND -> { if (!capture.timedOut) com.hardwareone.console.ble.EspNowBond.parse(capture.text)?.let { _espNowBond.value = it } }
-                        tag == TAG_AUTOMATIONS -> { _automationsBusy.value = false; if (!capture.timedOut) com.hardwareone.console.ble.AutomationList.parse(capture.text)?.let { _automations.value = it } }
+                        tag == TAG_AUTOMATIONS -> {
+                            _automationsBusy.value = false
+                            if (!capture.timedOut) com.hardwareone.console.ble.AutomationList.parse(capture.text)?.let { _automations.value = it }
+                            else activeFailure?.let { _automationStatus.value = it }
+                        }
                         tag == TAG_AUTOMATION_SYS -> {
-                            // `automation system status|enable|disable json` → {"schema":1,"enabled":bool}.
+                            // `automation system status|enable|disable json` → {"schema":1,"enabled":bool},
+                            // where `enabled` is whether the scheduler is running.
                             if (!capture.timedOut) runCatching { org.json.JSONObject(capture.text) }.getOrNull()
                                 ?.takeIf { it.has("enabled") }?.let { _automationsSystemOn.value = it.optBoolean("enabled") }
+                            else activeFailure?.let { _automationStatus.value = it }
                         }
                         tag == TAG_EN_MSGS -> onEspNowFeedMessages(capture.text, capture.timedOut)
                         tag == TAG_EN_REMOTE_ACK -> onEspNowRemoteAck(capture.text, capture.timedOut)
                         tag == TAG_EN_FILES_ACK -> onEspNowFilesAck(capture.text, capture.timedOut)
                         tag == TAG_EN_FETCH_ACK -> onEspNowFetchAck(capture.text, capture.timedOut)
+                        tag == TAG_EN_META_ACK -> onEspNowMetaAck(capture.text, capture.timedOut)
+                        tag == TAG_EN_SEND -> onEspNowSendAck(capture.text, capture.timedOut)
                         tag == TAG_MAP_INFO -> onMapInfoCapture(capture.text, capture.timedOut)
                         tag == TAG_MAP_LIST -> { if (!capture.timedOut) com.hardwareone.console.ble.MapListing.parse(capture.text)?.let { _mapList.value = it.maps } }
                         tag == TAG_MAP_GPS -> onMapGpsCapture(capture.text, capture.timedOut)
@@ -644,6 +752,9 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                     android.util.Log.w("ConsoleVM", "capture handler failed for tag=$tag", e)
                     // If a generation poll's handler blew up, keep the stream alive.
                     if (tag == TAG_LLM_RESULT && llmActive) pollLlmResult()
+                } finally {
+                    activeFailure = null
+                    activeBinary = null
                 }
             }
         }
@@ -676,8 +787,20 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     fun stopScan() = ble.stopScan()
     fun connect(device: DiscoveredDevice) = ble.connect(device.address)
     /** Connect by MAC — used by the widget's tap-to-reconnect (the address is persisted, unlike the
-     *  in-memory `lastDevice` that [reconnect] relies on, so this still works after a cold start). */
-    fun connectAddress(address: String) = ble.connect(address)
+     *  in-memory `lastDevice` that [reconnect] relies on, so this still works after a cold start).
+     *  While the phone link offers the console (or the console already runs on it) the widget's tap
+     *  uses the link instead: a direct attempt would end it, and on firmware 1.0 a device offering
+     *  the phone link does not offer the direct console. */
+    fun connectAddress(address: String) {
+        if (ble.transport.value == com.hardwareone.console.ble.ConsoleTransport.PHONE_LINK) return
+        if (ble.linkOffersConsole()) ble.attachLink() else ble.connect(address)
+    }
+
+    /** Run the console over the phone link (the Devices page's "via phone link" entry, the widget). */
+    fun attachPhoneLink() = ble.attachLink()
+
+    /** The phone link is up and its device offers the console. */
+    fun linkOffersConsole(): Boolean = ble.linkOffersConsole()
 
     /** Persist the current device snapshot to the home/lock-screen widget (connection, battery,
      *  identity, timestamp). Called on every state change and on the connected heartbeat. */
@@ -692,6 +815,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             connected = st is ConnectionState.Ready,
             name = info?.name ?: com.hardwareone.console.ble.deviceNameOrNull(st),
             address = info?.address,
+            viaLink = ble.transport.value == com.hardwareone.console.ble.ConsoleTransport.PHONE_LINK,
             batteryPct = bat?.percentage ?: -1,
             charging = bat?.charging == true,
             hasBattery = bat?.available == true,
@@ -766,23 +890,23 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun muteNotificationKind(kind: String) {
         if (kind.isBlank() || connectionState.value !is ConnectionState.Ready) return
-        ble.sendCommand("notifyusermute $kind")
+        // `notifyusermute <list>` REPLACES the whole mute list; `set <kind> on` changes one kind.
+        sendChecked("notifyusermute set $kind on")
     }
 
-    /** Raise/lower this user's importance floor (`info`/`success`/`warning`/`error`). */
+    /** Raise/lower this user's importance floor: `verbose`, `standard` (default) or `alert`. */
     fun setNotificationLevel(tier: String) {
         if (tier.isBlank() || connectionState.value !is ConnectionState.Ready) return
-        ble.sendCommand("notifylevel $tier")
+        sendChecked("notifylevel $tier")
     }
     fun reconnect() = ble.reconnect()
     fun dismissSecureFailure() = ble.dismissSecureFailure()
-    fun readStatus() = ble.readStatus()
 
     /** Push the phone's current UTC time to the device: `timeset <epoch_seconds>`. */
     fun syncClock() {
         val epoch = System.currentTimeMillis() / 1000
         append(LogEntry("> timeset $epoch  (sync clock)", LogEntry.Kind.OUTGOING))
-        ble.sendCommand("timeset $epoch")
+        sendChecked("timeset $epoch")
     }
 
     /** Request a fresh device-status snapshot (`status json`), captured off the console. */
@@ -837,16 +961,203 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     /** Fetch the device's feature registry. Admin-gated, so this runs after login. */
     private fun loadCapabilities() {
         if (connectionState.value !is ConnectionState.Ready) return
-        ble.sendCaptured("features json", TAG_FEATURES)
+        sendRead("features json", TAG_FEATURES)
     }
 
-    private fun noteUnsupportedCommand(line: String) {
-        if (!line.startsWith(UNKNOWN_CMD_PREFIX)) return
-        val verb = line.removePrefix(UNKNOWN_CMD_PREFIX).trim().substringBefore(' ')
-        if (verb.isEmpty() || verb in _unsupportedCommands.value) return
+    /** [verb] was answered `err unknown_command` (see [com.hardwareone.console.ble.ConsoleCore.unsupportedVerbs]). */
+    private fun noteUnsupportedVerb(verb: String) {
+        if (verb in _unsupportedCommands.value) return
         _unsupportedCommands.value = _unsupportedCommands.value + verb
         append(LogEntry("This device has no '$verb' command — the app will stop asking for it.", LogEntry.Kind.INFO))
     }
+
+    // --- Command refusals --------------------------------------------------------------
+    //
+    // Every request gets the executor's verdict (`@<id> ok|err <code>`); the reason is the body
+    // text (`Error: …`, `Usage: …`, `Unknown command: …`). Captured commands get a text refusal
+    // as Capture.failure; checked commands ([sendChecked]) get CommandVerdict.refused.
+    // Both end up here, so a refused command reads the same everywhere: the page shows the
+    // device's reason, a role refusal raises one "needs an admin" notice, and the console gets
+    // the line once rather than every poll.
+
+    /** The failure of the capture currently being dispatched (see the capture collector). */
+    private var activeFailure: String? = null
+
+    /** The raw `fileread … bin` body of the capture currently being dispatched, tied to it by its request id. */
+    private var activeBinary: ByteArray? = null
+
+    /** Capture tags whose last reply was a refusal: logged once until they next succeed. */
+    private val failingTags = mutableSetOf<String>()
+
+    // Polled reads that need an admin (`espnowmode|espnowencstatus|espnowmeshrole json`,
+    // `features json`, `automation system status json`). The login line only tells admin from
+    // non-admin, so the device's refusal decides: once it refused one for the session's role, it
+    // is not asked again until the session changes (each refusal also posts a denied event on the
+    // device), and the page says it needs an admin instead of showing a false state.
+    private val roleGatedReads = setOf(TAG_EN_MODE, TAG_EN_ENC, TAG_EN_MESHROLE, TAG_FEATURES, TAG_AUTOMATION_SYS)
+    private val _roleRefusedReads = MutableStateFlow<Set<String>>(emptySet())
+
+    /** ESP-NOW's live state (`espnowencstatus`) is refused for this account: the page shows "needs an admin". */
+    private val _espNowNeedsAdmin = MutableStateFlow(false)
+    val espNowNeedsAdmin: StateFlow<Boolean> = _espNowNeedsAdmin.asStateFlow()
+
+    /** The automation scheduler's state is refused for this account. */
+    private val _automationsSystemNeedsAdmin = MutableStateFlow(false)
+    val automationsSystemNeedsAdmin: StateFlow<Boolean> = _automationsSystemNeedsAdmin.asStateFlow()
+
+    private fun setRoleRefused(set: Set<String>) {
+        _roleRefusedReads.value = set
+        _espNowNeedsAdmin.value = TAG_EN_ENC in set || TAG_EN_MODE in set
+        _automationsSystemNeedsAdmin.value = TAG_AUTOMATION_SYS in set
+    }
+
+    /** A new session (sign-in, sign-out, another role, disconnect): ask the gated reads again. */
+    private fun resetRoleRefusals() { if (_roleRefusedReads.value.isNotEmpty()) setRoleRefused(emptySet()) }
+
+    /** A role-gated read: skipped once the device refused it for this session's role. */
+    private fun sendRead(command: String, tag: String) {
+        if (tag in _roleRefusedReads.value) return
+        ble.sendCaptured(command, tag)
+    }
+
+    private fun noteRoleRefusal(tag: String, failure: String) {
+        if (tag !in roleGatedReads || CommandReply.requiredPrivilege(failure) == null) return
+        if (tag in _roleRefusedReads.value) return
+        setRoleRefused(_roleRefusedReads.value + tag)
+        // Whatever a previous (admin) session read is not this account's to show.
+        when (tag) {
+            TAG_EN_MODE -> _espNowMode.value = null
+            TAG_EN_ENC -> _espNowEnc.value = null
+            TAG_EN_MESHROLE -> _espNowMeshRole.value = null
+            TAG_AUTOMATION_SYS -> _automationsSystemOn.value = null
+        }
+    }
+
+    private fun noteCaptureOutcome(c: com.hardwareone.console.ble.Capture): com.hardwareone.console.ble.Capture {
+        val failure = c.failure
+        if (failure == null) {
+            if (!c.timedOut) failingTags.remove(c.tag)
+            return c
+        }
+        noteRoleRefusal(c.tag, failure)
+        if (failingTags.add(c.tag)) {
+            val lead = if (c.code == com.hardwareone.console.ble.ConsoleReply.Codes.REPLY_LOST) "Reply lost" else "Device refused"
+            append(LogEntry("$lead (${c.tag}): $failure", LogEntry.Kind.ERROR))
+        }
+        activeFailure = describeFailure(failure)
+        return c.copy(timedOut = true)
+    }
+
+    /** The device's reason for the capture being dispatched, or [fallback] when it simply went silent. */
+    private fun failureOr(fallback: String): String = activeFailure ?: fallback
+
+    /** A person-readable sentence for a refusal line. */
+    fun describeFailure(line: String): String = when (CommandReply.requiredPrivilege(line)) {
+        CommandReply.Privilege.SUPER_ADMIN -> "This needs a super admin account."
+        CommandReply.Privilege.ADMIN -> "This needs an admin account."
+        CommandReply.Privilege.NOT_GUEST -> "Guest accounts are view-only."
+        null -> CommandReply.unknownVerb(line)?.let { "This firmware has no '$it' command." }
+            ?: CommandReply.failureReason(line)
+    }
+
+    /**
+     * Tell the person a command they asked for was refused, as a banner over the current page
+     * (the same surface device alerts use, marked as the app's own). The console keeps the line.
+     */
+    private fun noteRefusal(command: String, line: String) {
+        val verb = command.trim().substringBefore(' ')
+        val privilege = CommandReply.requiredPrivilege(line)
+        val title = when (privilege) {
+            CommandReply.Privilege.SUPER_ADMIN -> "Needs a super admin"
+            CommandReply.Privilege.ADMIN -> "Needs an admin"
+            CommandReply.Privilege.NOT_GUEST -> "View-only account"
+            // `err reply_lost`: it ran; only its answer is missing (never a refusal).
+            null -> if (com.hardwareone.console.ble.ConsoleReply.REPLY_LOST_TEXT in line) "Reply lost for '$verb'" else "Device refused '$verb'"
+        }
+        val msg = if (privilege != null) "'$verb': ${describeFailure(line)} Sign in with one to do this."
+        else describeFailure(line)
+        showLocalNotice(title, msg, DeviceNotification.Level.WARNING)
+    }
+
+    /** Raise an app-side notice on the banner. Kind [LOCAL_NOTICE_KIND] keeps it out of the alerts list. */
+    fun isLocalNotice(card: DeviceNotification?): Boolean = card?.kind == LOCAL_NOTICE_KIND
+
+    fun showLocalNotice(title: String, msg: String, level: DeviceNotification.Level = DeviceNotification.Level.INFO) {
+        showBanner(
+            DeviceNotification(
+                kind = LOCAL_NOTICE_KIND, level = level, title = title, msg = msg,
+                durationMs = 6_000, receivedAt = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    /**
+     * Send [command] as a checked command and wait for its reply (see
+     * [com.hardwareone.console.ble.ConsoleCore.sendForVerdict]): the reply carries the request's
+     * id, so the verdict is this command's — two quick taps, or a command and a poll, can never
+     * take each other's answer. Lines it prints still reach the console; mirror output is never a
+     * verdict. [timeoutMs] runs from when the command goes on the wire; the extra bound here only
+     * covers a request still waiting in the queue behind a long transfer.
+     */
+    private suspend fun awaitReply(
+        command: String,
+        timeoutMs: Long = com.hardwareone.console.ble.ConsoleCore.VERDICT_TIMEOUT_MS,
+        json: Boolean = false,
+    ): com.hardwareone.console.ble.CommandVerdict {
+        val done = kotlinx.coroutines.CompletableDeferred<com.hardwareone.console.ble.CommandVerdict>()
+        ble.sendForVerdict(command, timeoutMs, json) { done.complete(it) }
+        return kotlinx.coroutines.withTimeoutOrNull(timeoutMs + VERDICT_QUEUE_SLACK_MS) { done.await() }
+            ?: com.hardwareone.console.ble.CommandVerdict(null, emptyList(), timedOut = true)
+    }
+
+    /** The verdict of [command] (its reply's first line, or the JSON object when [json]), or null without a reply. */
+    private suspend fun awaitVerdict(command: String, timeoutMs: Long = com.hardwareone.console.ble.ConsoleCore.VERDICT_TIMEOUT_MS, json: Boolean = false): com.hardwareone.console.ble.CommandVerdict? =
+        awaitReply(command, timeoutMs, json).takeUnless { it.timedOut || it.line == null }
+
+    /** The line to report for a refused verdict. */
+    private fun refusalLine(reply: String): String =
+        if (reply.trimStart().startsWith("{")) jsonError(reply) else CommandReply.firstLine(reply)
+
+    /**
+     * Send a plain (text-reply) command and surface a refusal instead of ignoring it.
+     * [toggle] marks a start/stop/open/close command, whose "already in that state" refusal is
+     * the outcome the person wanted and so is not reported. [json]: the command answers with a
+     * JSON object. [onFailure] gets the refusal line; [onDone] runs after the verdict (or its
+     * timeout) either way.
+     */
+    private fun sendChecked(
+        command: String,
+        toggle: Boolean = false,
+        json: Boolean = false,
+        onFailure: ((String) -> Unit)? = null,
+        onDone: (() -> Unit)? = null,
+    ) {
+        if (connectionState.value !is ConnectionState.Ready) return
+        viewModelScope.launch {
+            val v = awaitVerdict(command, json = json)
+            val reply = v?.line
+            if (v != null && reply != null && v.replyLost) {
+                // It ran: not a refusal, and not undone here. Its page's next read shows the result.
+                noteRefusal(command, reply)
+                onDone?.invoke()
+                return@launch
+            }
+            // "Already in that state" is still `err failed` with its reason in the body text.
+            if (v != null && reply != null && v.refused &&
+                !(toggle && (CommandReply.isAlreadyInState(reply) || CommandReply.isJsonAlreadyInState(reply)))
+            ) {
+                val line = refusalLine(reply)
+                noteRefusal(command, line)
+                onFailure?.invoke(line)
+            }
+            onDone?.invoke()
+        }
+    }
+
+    /** The `error` text of a JSON failure reply, as an `Error: …` line. */
+    private fun jsonError(reply: String): String =
+        "Error: " + (runCatching { org.json.JSONObject(reply).optString("error") }.getOrNull()
+            ?.takeIf { it.isNotEmpty() } ?: "the device reported a failure")
 
     /**
      * The single gate every device-dependent request goes through: true when this device is known
@@ -876,7 +1187,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     private val toolGates = listOf(
         ToolGate("Sensors", com.hardwareone.console.ble.DeviceCapabilities.FEATURE_I2C, listOf("sensors", "devices")),
-        ToolGate("R1 Health", "r1health", listOf("healthstatus")),
+        ToolGate("R1 Health", "r1health", listOf("ring")),
         ToolGate("Camera", "camera", emptyList()),
         ToolGate("Microphone", "microphone", emptyList()),
         ToolGate("ESP-NOW", "espnow", emptyList()),
@@ -938,11 +1249,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     /** Status only — cheap, and the one part that stays true with the ring away. */
     fun refreshHealthStatus() {
         if (connectionState.value !is ConnectionState.Ready) return
-        if (!deviceSupports("r1health", "healthstatus")) {
+        if (!deviceSupports("r1health", "ring")) {
             _healthError.value = "This firmware was built without R1 Health support."
             return
         }
-        ble.sendCaptured("healthstatus json", TAG_HEALTH_STATUS)
+        ble.sendCaptured("ring health json", TAG_HEALTH_STATUS)
     }
 
     /**
@@ -954,12 +1265,92 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
      * [HEALTH_TAIL_BYTES] are fetched, and the partial row that a mid-file offset lands in is
      * discarded rather than mis-parsed.
      */
-    fun loadHealthLog(path: String = DEFAULT_HEALTH_LOG) {
+    fun loadHealthLog(path: String? = null) {
         if (connectionState.value !is ConnectionState.Ready || _healthBusy.value) return
-        if (!deviceSupports("r1health", "healthstatus")) {
+        if (!deviceSupports("r1health", "ring")) {
             _healthError.value = "This firmware was built without R1 Health support."
             return
         }
+        if (path == null) { findHealthLog(); return }
+        startHealthRead(path)
+    }
+
+    // The logger writes one file per day (or per boot while the clock is unset):
+    //   /logging_captures/sensors/2026-07-27/health-2026-07-27.csv
+    //   /logging_captures/sensors/boot-000123/health-boot123-45678.csv
+    // so the newest one is found by listing, never assumed (System_SensorLogging.cpp). While a
+    // usable SD card is in, the same path is written under /sd (System_VFS.cpp's log tier), so
+    // both trees are searched and the newest file across them is read.
+    private val healthDirQueue = ArrayDeque<String>()
+    private val healthRootQueue = ArrayDeque<String>()
+    private val healthCandidates = mutableListOf<String>()
+    private var healthRoot = ""
+    /** The flash tree's listing failure, reported only when no tree had a log. */
+    private var healthRootError: String? = null
+
+    private fun findHealthLog() {
+        healthDirQueue.clear()
+        healthRootQueue.clear()
+        healthRootQueue.addAll(com.hardwareone.console.ble.HealthLogFiles.ROOTS)
+        healthCandidates.clear()
+        healthRootError = null
+        _healthError.value = null
+        _healthBusy.value = true
+        nextHealthRoot()
+    }
+
+    private fun nextHealthRoot() {
+        healthDirQueue.clear()
+        val root = healthRootQueue.removeFirstOrNull()
+        if (root == null) {
+            val newest = com.hardwareone.console.ble.HealthLogFiles.newestPath(healthCandidates)
+            when {
+                newest != null -> startHealthRead(newest)
+                healthRootError != null -> failHealth(healthRootError!!)
+                else -> failHealth("No health log on the device yet. Turn health logging on and give it time to record.")
+            }
+            return
+        }
+        healthRoot = root
+        ble.sendCaptured("files json ${q(root)}", TAG_HEALTH_FIND + root)
+    }
+
+    private fun onHealthFindCapture(dir: String, text: String, timedOut: Boolean) {
+        val listing = if (timedOut) null else com.hardwareone.console.ble.FileListing.parse(text)
+        if (listing == null || !listing.success) {
+            if (dir == healthRoot) {
+                // No card (or no tree on it) is normal; only the flash tree's failure is worth saying.
+                if (dir == HEALTH_LOG_ROOT) {
+                    healthRootError = activeFailure ?: listing?.error?.let { "Couldn't list $HEALTH_LOG_ROOT: $it" }
+                        ?: "No reply listing $HEALTH_LOG_ROOT — reading logs needs the Secure Channel and an admin login."
+                }
+                nextHealthRoot()
+                return
+            }
+            nextHealthDir()
+            return
+        }
+        com.hardwareone.console.ble.HealthLogFiles.newest(listing.entries)?.let {
+            healthCandidates += joinPath(dir, it)
+            nextHealthRoot() // the newest of this tree is found
+            return
+        }
+        if (dir == healthRoot) {
+            healthDirQueue.addAll(com.hardwareone.console.ble.HealthLogFiles.dirsNewestFirst(listing.entries, healthRoot))
+        }
+        nextHealthDir()
+    }
+
+    private fun nextHealthDir() {
+        val next = healthDirQueue.removeFirstOrNull()
+        if (next == null) {
+            nextHealthRoot()
+            return
+        }
+        ble.sendCaptured("files json ${q(next)}", TAG_HEALTH_FIND + next)
+    }
+
+    private fun startHealthRead(path: String) {
         healthPath = path
         healthHeader = null
         healthReadOffset = 0L
@@ -970,7 +1361,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun onHealthReadCapture(text: String, timedOut: Boolean) {
-        if (timedOut) { failHealth("Timed out reading ${healthPath.substringAfterLast('/')}."); return }
+        if (timedOut) { failHealth(failureOr("Timed out reading ${healthPath.substringAfterLast('/')}.")); return }
         val r = com.hardwareone.console.ble.FileReadChunk.parse(text)
             ?: run { failHealth("Unexpected reply while reading the log."); return }
         if (!r.success) {
@@ -1001,6 +1392,19 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
         // First window: keep the header, then decide whether to jump.
         if (healthHeader == null) {
+            // Sealed at rest (capture encryption; the default for sessions with the ring): fileread
+            // ships the ciphertext, so there is nothing here to chart. The device's own viewer
+            // (`fileview`, System_Filesystem.cpp) reveals the rows on any transport.
+            if (com.hardwareone.console.ble.HealthLogFiles.isSealed(chunk)) {
+                failHealth(
+                    "${healthPath.substringAfterLast('/')} is sealed on the device (capture encryption), " +
+                        "so the app can't chart it. Its rows show in the Console with " +
+                        "fileview \"$healthPath\" [page]; an admin can also write a readable copy with " +
+                        "capturecrypt export \"$healthPath\" \"<out path>\" (it must be inside " +
+                        "/logging_captures).",
+                )
+                return
+            }
             healthHeader = chunk.lineSequence().firstOrNull { it.contains("r1_") || it.contains(',') }
             val tailStart = r.size - HEALTH_TAIL_BYTES
             if (!r.eof && tailStart > r.offset + r.len) {
@@ -1041,8 +1445,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     fun setHealthLogging(on: Boolean) {
         if (connectionState.value !is ConnectionState.Ready) return
         if (!deviceSupports("r1health", "healthlogging")) return
-        ble.sendCommand("healthlogging ${if (on) "on" else "off"}")
-        refreshHealthStatus()
+        sendChecked(
+            "healthlogging ${if (on) "on" else "off"}", toggle = true,
+            onFailure = { _healthError.value = describeFailure(it) },
+            onDone = { refreshHealthStatus() },
+        )
     }
 
     /** Fetch battery telemetry (`batterystatus json`), captured off-console. */
@@ -1145,9 +1552,9 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     fun loadEspNow() {
         if (connectionState.value !is ConnectionState.Ready) return
         _espNowLoading.value = true
-        ble.sendCaptured("espnowmode json", TAG_EN_MODE)
-        ble.sendCaptured("espnowencstatus json", TAG_EN_ENC)
-        ble.sendCaptured("espnowmeshrole json", TAG_EN_MESHROLE)
+        sendRead("espnowmode json", TAG_EN_MODE) // admin-only, as are the next two
+        sendRead("espnowencstatus json", TAG_EN_ENC)
+        sendRead("espnowmeshrole json", TAG_EN_MESHROLE)
         ble.sendCaptured("espnowdeviceinfo json", TAG_EN_DEVINFO)
         ble.sendCaptured("espnowlist json", TAG_EN_LIST)
         ble.sendCaptured("espnowdevices json", TAG_EN_DEVICES) // peer smart-home metadata + liveness
@@ -1167,21 +1574,29 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         if (connectionState.value is ConnectionState.Ready) ble.sendCaptured("bondstatus json", TAG_EN_BOND)
     }
 
-    private fun bondCmdThenReload(cmd: String) {
-        if (connectionState.value !is ConnectionState.Ready) return
-        ble.sendCommand(cmd)
-        viewModelScope.launch { kotlinx.coroutines.delay(1_000); loadEspNowBond() }
+    /** A bond command with its verdict: a refusal is shown on the banner, then the status re-reads.
+     *  [toggle]: "Bond mode is not running" for a disconnect is the state the person wanted. */
+    private fun bondCmdThenReload(cmd: String, toggle: Boolean = false) {
+        sendChecked(cmd, toggle = toggle, onDone = {
+            viewModelScope.launch { kotlinx.coroutines.delay(1_000); loadEspNowBond() }
+        })
     }
 
+    /** `bondconnect` on a bond that is agreed and running answers an Error that says to use
+     *  `bondresync`; the screen hides Connect then. */
     fun bondConnect(peer: String) { if (peer.isNotEmpty()) bondCmdThenReload("bondconnect $peer") }
-    fun bondDisconnect() = bondCmdThenReload("bonddisconnect")
+    fun bondDisconnect() = bondCmdThenReload("bonddisconnect", toggle = true)
     fun bondResync() = bondCmdThenReload("bondresync")
 
+    /** `bondrole auto`: give the role choice up (the partner's choice, or the address, decides). */
+    fun setBondRoleAuto() = bondCmdThenReload("bondrole auto")
+
     /**
-     * Swap master/worker on BOTH devices (mirrors the web's bond role swap). Flip the PEER first via
-     * the bond session (`remote:bondrole …`, routed to the bonded device, no creds), then flip
-     * locally — the order matters: doing local first races the handshake (worker would send CAP_REQ
-     * before the peer became master). Fire-and-forget like the web's per-step commands, then reload.
+     * Swap master/worker on BOTH devices, as the firmware's own web page and OLED do: flip the
+     * PEER first via the bond session (`remote:bondrole …`, routed to the bonded device, no creds),
+     * then flip locally — doing local first races the handshake. A refused or unsent first step
+     * ends the swap with its reason, so the two devices are never left with the same role by us.
+     * Both steps make the role a chosen one (sticky across `bondconnect`).
      */
     fun swapBondRoles() {
         if (connectionState.value !is ConnectionState.Ready) return
@@ -1191,9 +1606,27 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         val peerNew = if (localMaster) "master" else "worker"
         val localNew = if (localMaster) "worker" else "master"
         viewModelScope.launch {
-            ble.sendCommand("remote:bondrole $peerNew") // peer first (avoids the handshake race)
-            kotlinx.coroutines.delay(700)
-            ble.sendCommand("bondrole $localNew")        // then local
+            val remoteCmd = "remote:bondrole $peerNew"
+            val first = awaitVerdict(remoteCmd, timeoutMs = 6_000)
+            when {
+                first == null -> showLocalNotice(
+                    "Roles not swapped", "The device gave no answer to the first step; this device keeps its role.",
+                    DeviceNotification.Level.WARNING,
+                )
+                first.refused -> noteRefusal(remoteCmd, refusalLine(first.line!!))
+                else -> {
+                    val localCmd = "bondrole $localNew"
+                    val second = awaitVerdict(localCmd)?.takeIf { it.refused }?.line
+                    if (second != null) {
+                        showLocalNotice(
+                            "Roles half swapped",
+                            "The bonded device was sent its new role, but this device did not change: " +
+                                describeFailure(refusalLine(second)) + " Run 'bondrole $localNew'.",
+                            DeviceNotification.Level.WARNING,
+                        )
+                    }
+                }
+            }
             kotlinx.coroutines.delay(1_200)
             loadEspNowBond()
         }
@@ -1213,24 +1646,75 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** A metadata setter's argument: `clear` for an empty value, else one device token (null when
+     *  the tokenizer cannot carry it). */
+    private fun setterArg(value: String): String? = if (value.isEmpty()) "clear" else CommandReply.token(value)
+
     /** Edit a PEER's smart-home metadata by running the same setter the local config uses, but ON
-     *  the peer via espnowremote (needs the peer's creds + ESP-NOW encryption). Re-fetches after. */
+     *  the peer via `espnowremote json` (needs the peer's creds + ESP-NOW encryption). The setter's
+     *  reply is the request's result row (shown under the form); a success re-pulls the metadata. */
     fun editEspNowPeerMeta(mac: String, user: String, pass: String, field: String, value: String) {
         if (connectionState.value !is ConnectionState.Ready) return
+        if (field == "name") {
+            com.hardwareone.console.ble.DeviceName.check(value)?.let { _espNowMetaStatus.value = "Error: $it"; return }
+        }
         val setter = when (field) {
-            "name" -> "espnowsetname ${q(value)}"
-            "friendlyName" -> "espnowfriendlyname ${if (value.isEmpty()) "clear" else q(value)}"
-            "room" -> "espnowroom ${if (value.isEmpty()) "clear" else q(value)}"
-            "zone" -> "espnowzone ${if (value.isEmpty()) "clear" else q(value)}"
-            "tags" -> "espnowtags ${if (value.isEmpty()) "clear" else q(value)}"
+            "name" -> "devicename $value"
+            "friendlyName" -> setterArg(value)?.let { "espnowfriendlyname $it" }
+            "room" -> setterArg(value)?.let { "espnowroom $it" }
+            "zone" -> setterArg(value)?.let { "espnowzone $it" }
+            "tags" -> setterArg(value)?.let { "espnowtags $it" }
             "stationary" -> "espnowstationary ${if (value == "1") "1" else "0"}"
             else -> return
         }
-        ble.sendCommand("espnowremote $mac $user $pass $setter")
-        // The setter mutates the peer's gSettings; the gateway's cache only updates when the peer
-        // pushes, so force a fresh pull (sync) rather than reading the stale cache.
-        viewModelScope.launch { kotlinx.coroutines.delay(800); syncEspNowPeerMeta(mac) }
+        if (setter == null) { _espNowMetaStatus.value = "Error: A value with a double quote in it cannot be sent."; return }
+        val built = com.hardwareone.console.ble.EspNowRemote.remote(mac, user, pass, setter)
+        if (built.line == null) { _espNowMetaStatus.value = "Error: ${built.error}"; return }
+        espNowMetaMac = mac
+        espNowMetaReqId = 0L
+        _espNowMetaStatus.value = "Saving…"
+        ble.sendCaptured(built.line, TAG_EN_META_ACK)
     }
+
+    private fun onEspNowMetaAck(text: String, timedOut: Boolean) {
+        val ack = if (timedOut) null else com.hardwareone.console.ble.EspNowAck.parse(text)
+        when {
+            ack == null -> _espNowMetaStatus.value = "Error: " + failureOr(if (timedOut) "No answer from the gateway." else "Bad reply.")
+            !ack.ok -> _espNowMetaStatus.value = "Error: " + com.hardwareone.console.ble.EspNowAck.describe(ack.error ?: "")
+            else -> {
+                espNowMetaReqId = ack.reqId
+                espNowIssuedReqIds.add(ack.reqId)
+                _espNowMetaStatus.value = if (ack.queued) "Waiting for the session with the device to open…" else "Sent; waiting for the device…"
+                pollEspNowFeed()
+                val reqId = ack.reqId
+                viewModelScope.launch {
+                    kotlinx.coroutines.delay(ESPNOW_REMOTE_BACKSTOP_MS)
+                    if (espNowMetaReqId == reqId && _espNowMetaStatus.value?.endsWith("…") == true) {
+                        _espNowMetaStatus.value = "Error: No reply for this request (the gateway may have dropped it)."
+                    }
+                }
+            }
+        }
+    }
+
+    /** The metadata setter's result row: its reply text, a failure lead, or an outcome row. */
+    private fun checkEspNowMetaResult() {
+        if (espNowMetaReqId == 0L) return
+        val o = com.hardwareone.console.ble.EspNowRemoteOutcome.of(espNowRecords.values, espNowMetaReqId)
+        val status = when {
+            o.kind == com.hardwareone.console.ble.EspNowRemoteOutcome.Kind.PENDING -> return
+            o.isFailure -> "Error: ${o.text.trim()}"
+            CommandReply.isTextFailure(o.output) -> "Error: " + CommandReply.failureReason(o.output)
+            else -> CommandReply.stripOk(CommandReply.firstLine(o.output)).ifEmpty { "Saved." }
+        }
+        if (status == _espNowMetaStatus.value) return
+        _espNowMetaStatus.value = status
+        // The setter changed the peer's settings; the gateway's cache only updates when the peer
+        // pushes, so force a fresh pull (sync) rather than reading the stale cache.
+        if (!status.startsWith("Error")) syncEspNowPeerMeta(espNowMetaMac)
+    }
+
+    fun clearEspNowMetaStatus() { _espNowMetaStatus.value = null; espNowMetaReqId = 0L }
 
     /** Poll just the dynamic bits (paired liveness + mesh peers + metadata) on a timer. */
     fun refreshEspNowPeers() {
@@ -1257,7 +1741,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     fun loadAutomations() {
         if (connectionState.value !is ConnectionState.Ready) return
         _automationsBusy.value = true
-        ble.sendCaptured("automation system status json", TAG_AUTOMATION_SYS) // {"schema":1,"enabled":bool}
+        sendRead("automation system status json", TAG_AUTOMATION_SYS) // {"schema":1,"enabled":bool}; admin
         ble.sendCaptured("automationlist json", TAG_AUTOMATIONS) // sent last → clears busy
     }
 
@@ -1265,22 +1749,19 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { kotlinx.coroutines.delay(500); loadAutomations() }
     }
 
-    /** Run now. `automationrun id=` replies text ("OK" / "Error: …"), which the JSON capture can't
-     *  claim — so grab the first OK/Error line off the incoming stream, scoped to right after the
-     *  send, and surface a failure message (e.g. "automation not found"). */
+    /** Run now. `automation run id=` replies text (`OK` / a failure lead), which the JSON capture
+     *  can't claim — so take the command's verdict off the incoming stream (skipping the output
+     *  its commands print first) and surface a failure (e.g. "automation not found"). */
     fun runAutomation(id: Long) {
         if (connectionState.value !is ConnectionState.Ready) return
         _automationStatus.value = "Running…"
         viewModelScope.launch {
-            ble.sendCommand("automationrun id=$id")
-            val line = kotlinx.coroutines.withTimeoutOrNull(2500L) {
-                ble.incoming.first { val t = it.trim(); t == "OK" || t.startsWith("Error:") }
-            }?.trim()
-            _automationStatus.value = if (line != null && line.startsWith("Error:")) line else null
+            val line = awaitVerdict("automation run id=$id", timeoutMs = 2_500)?.takeIf { it.refused }?.line
+            _automationStatus.value = line?.let { describeFailure(refusalLine(it)) }
             loadAutomations()
         }
     }
-    fun triggerAutomation(id: Long) { sendAutomationCmd("automationtrigger id=$id") }
+    fun triggerAutomation(id: Long) { sendAutomationCmd("automation trigger id=$id") }
     fun setAutomationEnabled(id: Long, on: Boolean) {
         sendAutomationCmd("automation ${if (on) "enable" else "disable"} id=$id"); reloadAutomationsSoon()
     }
@@ -1294,7 +1775,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun sendAutomationCmd(cmd: String) {
-        if (connectionState.value is ConnectionState.Ready) ble.sendCommand(cmd)
+        sendChecked(cmd, onFailure = { _automationStatus.value = describeFailure(it) })
     }
 
     // --- ESP-NOW per-peer message feed (device detail screen) ---
@@ -1312,7 +1793,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             _espNowFeed.value = emptyList()
             clearEspNowRemote()
             clearEspNowFiles()
+            clearEspNowMetaStatus()
+            _espNowSendStatus.value = null
         }
+        // A refusal is retried on every open (the person may have signed in as an admin since).
+        _espNowFeedError.value = null
         // New open: invalidate any request still in flight from a previous open so its reply can't
         // hijack this session's cursor (it would page forward from the stale `since` and skip the
         // history we just reset to 0). The stale reply lands, is discarded, and restarts cleanly.
@@ -1358,11 +1843,30 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     /** Nudge the drain loop (e.g. after sending a chat message) if it happens to be idle. */
     fun pollEspNowFeed() = schedulePoll(0)
 
-    /** Send a text message to the peer (`espnowsend <mac> <message>`). The send is recorded in
-     *  shared device history, so it comes back through the feed (no optimistic echo to de-dupe). */
+    /** Send a text message to the peer (`espnowsend json <mac> <message>`, captured so a refusal
+     *  is shown: over 1024 bytes, messages already waiting, no session for a long message). An
+     *  accepted send is recorded in shared device history, so it comes back through the feed (no
+     *  optimistic echo to de-dupe) with its delivery state. */
     fun sendEspNowMessage(mac: String, text: String) {
         if (connectionState.value !is ConnectionState.Ready || text.isBlank()) return
-        ble.sendCommand("espnowsend $mac $text")
+        val size = text.toByteArray(Charsets.UTF_8).size
+        if (size > com.hardwareone.console.ble.EspNowRemote.MAX_MESSAGE_BYTES) {
+            _espNowSendStatus.value = com.hardwareone.console.ble.EspNowSendAck.describe("too long")
+            return
+        }
+        _espNowSendStatus.value = null
+        ble.sendCaptured("espnowsend json $mac $text", TAG_EN_SEND)
+    }
+
+    private fun onEspNowSendAck(text: String, timedOut: Boolean) {
+        val ack = if (timedOut) null else com.hardwareone.console.ble.EspNowSendAck.parse(text)
+        _espNowSendStatus.value = when {
+            ack == null -> "Not sent: " + failureOr(if (timedOut) "no answer from the gateway." else "bad reply.")
+            !ack.ok -> com.hardwareone.console.ble.EspNowSendAck.describe(ack.error ?: "")
+            ack.queued -> "Queued until the session with the device opens."
+            else -> null
+        }
+        pollEspNowFeed()
     }
 
     fun clearEspNowFeed() {
@@ -1384,32 +1888,51 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             // and restart this session's paging cleanly.
             schedulePoll(0); return
         }
-        if (timedOut) { schedulePoll(500); return } // dropped reply — retry the same cursor shortly
+        if (timedOut) {
+            // A refusal (since firmware 1.0 `espnowmessages` needs an admin): stop polling — asking
+            // every 500 ms would never succeed — and say why on the device screen.
+            activeFailure?.let { reason ->
+                _espNowFeedError.value = reason
+                _espNowRemoteBusy.value = false
+                _espNowFilesBusy.value = false
+                _espNowFetchBusy.value = false
+                return
+            }
+            schedulePoll(500); return // dropped reply — retry the same cursor shortly
+        }
         val parsed = com.hardwareone.console.ble.EspNowMessages.parse(text)
         if (parsed == null || parsed.error != null) { schedulePoll(500); return }
         if (parsed.messages.isEmpty()) {
             // Empty page ({"messages":[]}) = the device is caught up: the pull terminator (serialize
             // contract rule 3). Once the command's output has been collected, this ends the pull.
             if (_espNowRemoteBusy.value && _espNowRemoteResult.value != null) _espNowRemoteBusy.value = false
-            completeEspNowFilesIfReady() // assemble a pending remote `files json` result
+            completeEspNowFilesIfReady(caughtUp = true) // assemble a pending remote `files json` result
             schedulePoll(1_200) // idle cadence — watch for new chat / late-arriving output
             return
         }
         var changed = false
+        val now = android.os.SystemClock.elapsedRealtime()
         for (m in parsed.messages) {
             if (m.seq > espNowFeedSince) espNowFeedSince = m.seq
-            if (espNowRecords.put(m.seq, m) == null) changed = true
+            if (espNowRecords.put(m.seq, m) == null) {
+                changed = true
+                // A new row of an open request is progress (streamed lines extend the firmware's
+                // own deadline too); it keeps that request's backstop from firing.
+                if (m.reqId != 0L && m.reqId == espNowRemoteReqId) espNowRemoteLastProgressMs = now
+                if (m.reqId != 0L && m.reqId == espNowFilesReqId) espNowFilesLastProgressMs = now
+            }
         }
         // Cap the raw buffer (keep the newest by seq).
         if (espNowRecords.size > 300) {
             espNowRecords.keys.sorted().take(espNowRecords.size - 300).forEach { espNowRecords.remove(it) }
         }
         if (changed) {
-            // New records = progress; keep the remote-command watchdog alive while output flows.
-            if (_espNowRemoteBusy.value) espNowRemoteLastProgressMs = android.os.SystemClock.elapsedRealtime()
             recomputeEspNowFeed()
+            completeEspNowFilesIfReady(caughtUp = false) // an outcome row or a refusal ends a listing at once
+            checkEspNowMetaResult()
+            checkEspNowFetchResult()
         }
-        checkEspNowFetchEvent(parsed.messages) // terminal type:4/5 for an in-flight fetch
+        checkEspNowFetchEvent(parsed.messages) // local type:4/5 receive event for an in-flight fetch
         schedulePoll(0) // full page received — drain the next one immediately (forward paging)
     }
 
@@ -1419,14 +1942,14 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     private fun recomputeEspNowFeed() {
         val sorted = espNowRecords.values.sortedBy { it.seq }
 
-        // Command result: the records carrying the issued command's reqId (serialize contract rule
-        // 5), in seq order. The firmware tags streamed output (memreport/logs) with the command's
-        // reqId too, so this captures the full body. Not gated on the busy flag, so a late-paged
-        // frame keeps appending; the empty-page terminator just stops the spinner.
-        if (espNowRemoteReqId != 0L) {
-            val out = sorted.filter { !it.sent && it.reqId == espNowRemoteReqId }
-            if (out.isNotEmpty()) _espNowRemoteResult.value = out.joinToString("") { it.msg }
-        }
+        // Command result: the rows carrying the issued command's reqId, in seq order. The firmware
+        // tags streamed output (memreport/logs) with the command's reqId too, so this captures the
+        // full body. Not gated on the busy flag, so a late-paged row keeps appending; the
+        // empty-page terminator just stops the spinner. An outcome row (Busy / Refused / No answer
+        // / No result) is the request's end and shows as an error; a late result replaces it.
+        if (espNowRemoteReqId != 0L) applyEspNowRemoteOutcome(
+            com.hardwareone.console.ble.EspNowRemoteOutcome.of(espNowRecords.values, espNowRemoteReqId),
+        )
 
         // Chat feed: group/reassemble chunked messages by reqId; reqId-0 records stand alone by seq.
         val groups = LinkedHashMap<String, MutableList<com.hardwareone.console.ble.EspNowMessages.Message>>()
@@ -1455,6 +1978,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                         text = ordered.joinToString("") { it.msg },
                         outgoing = first.sent,
                         state = if (first.sent) first.sendState else -1,
+                        reason = if (first.sent) first.reason else "",
                     ),
                 )
             }
@@ -1467,39 +1991,77 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- ESP-NOW remote command runner (device detail → Command tab) ---
 
-    /** Run a CLI command on a peer (`espnowremote … json`); the result arrives via the feed and is
-     *  matched by reqId into [espNowRemoteResult]. Requires ESP-NOW encryption + the peer's creds. */
+    /** Run a CLI command on a peer (`espnowremote json <mac> <user> <pass> <command>`); the result
+     *  arrives via the feed and is matched by reqId into [espNowRemoteResult]. The command is
+     *  forwarded as typed (the peer rejects extra words, so nothing is appended). Requires ESP-NOW
+     *  encryption + the peer's creds. The line carries the password: it is never logged. */
     fun runEspNowRemote(mac: String, user: String, pass: String, command: String) {
         if (connectionState.value !is ConnectionState.Ready || command.isBlank()) return
         _espNowRemoteError.value = null
         _espNowRemoteResult.value = null
+        _espNowRemoteLate.value = false
         espNowRemoteReqId = 0L
+        val built = com.hardwareone.console.ble.EspNowRemote.remote(mac, user, pass, command)
+        if (built.line == null) { _espNowRemoteError.value = built.error; return }
         _espNowRemoteBusy.value = true
-        ble.sendCaptured("espnowremote $mac $user $pass $command json", TAG_EN_REMOTE_ACK)
+        ble.sendCaptured(built.line, TAG_EN_REMOTE_ACK)
     }
 
     private fun onEspNowRemoteAck(text: String, timedOut: Boolean) {
-        if (timedOut) { _espNowRemoteBusy.value = false; _espNowRemoteError.value = "Timed out sending."; return }
+        if (timedOut) { _espNowRemoteBusy.value = false; _espNowRemoteError.value = failureOr("No answer from the gateway."); return }
         val ack = com.hardwareone.console.ble.EspNowAck.parse(text)
         if (ack == null) { _espNowRemoteBusy.value = false; _espNowRemoteError.value = "Bad reply."; return }
-        if (!ack.ok) { _espNowRemoteBusy.value = false; _espNowRemoteError.value = ack.error ?: "Failed."; return }
-        // Sent OK — page the peer's output in by reqId. The pull terminates on the empty
-        // {"messages":[]} page (handled in onEspNowFeedMessages); this watchdog is only a fallback
-        // for a peer that never answers at all (bad creds / unreachable): if nothing arrives after a
-        // quiet gap, clear the spinner and surface the error. Progress (new records) keeps it alive.
+        if (!ack.ok) {
+            _espNowRemoteBusy.value = false
+            _espNowRemoteError.value = com.hardwareone.console.ble.EspNowAck.describe(ack.error ?: "")
+            return
+        }
+        // Sent — page the peer's output in by reqId. The firmware ends every tracked request in one
+        // row (the output or an outcome); the pull also ends on the empty {"messages":[]} page once
+        // output is in. This deadline is only a backstop above the firmware's own timers, for a
+        // request the gateway dropped from its 16-entry table. New rows for the reqId extend it.
         espNowRemoteReqId = ack.reqId
         espNowIssuedReqIds.add(ack.reqId) // so its output is routed to the Command tab, not chat
         espNowRemoteLastProgressMs = android.os.SystemClock.elapsedRealtime()
         pollEspNowFeed()
+        val reqId = ack.reqId
         viewModelScope.launch {
-            while (_espNowRemoteBusy.value) {
+            while (_espNowRemoteBusy.value && espNowRemoteReqId == reqId) {
                 kotlinx.coroutines.delay(1_000)
-                if (!_espNowRemoteBusy.value) break
-                if (android.os.SystemClock.elapsedRealtime() - espNowRemoteLastProgressMs > 5_000) {
+                if (!_espNowRemoteBusy.value || espNowRemoteReqId != reqId) break
+                if (android.os.SystemClock.elapsedRealtime() - espNowRemoteLastProgressMs > ESPNOW_REMOTE_BACKSTOP_MS) {
                     _espNowRemoteBusy.value = false
-                    if (_espNowRemoteResult.value == null) _espNowRemoteError.value = "No response from peer."
+                    if (_espNowRemoteResult.value == null) {
+                        _espNowRemoteError.value = "No reply for this request (the gateway may have dropped it)."
+                    }
                     break
                 }
+            }
+        }
+    }
+
+    /** Show what the rows of the open command say (see [com.hardwareone.console.ble.EspNowRemoteOutcome]). */
+    private fun applyEspNowRemoteOutcome(o: com.hardwareone.console.ble.EspNowRemoteOutcome) {
+        when {
+            o.kind == com.hardwareone.console.ble.EspNowRemoteOutcome.Kind.PENDING -> return
+            o.isFailure -> {
+                // The request's end. Output streamed before it stays visible; the verdict is the error.
+                _espNowRemoteResult.value = o.output.ifEmpty { null }
+                _espNowRemoteError.value = o.text.trim()
+                _espNowRemoteLate.value = false
+                _espNowRemoteBusy.value = false
+            }
+            o.kind == com.hardwareone.console.ble.EspNowRemoteOutcome.Kind.LATE -> {
+                // A result after "No result"/"No answer": it replaces that verdict.
+                _espNowRemoteResult.value = o.output
+                _espNowRemoteError.value = null
+                _espNowRemoteLate.value = true
+                _espNowRemoteBusy.value = false
+            }
+            else -> {
+                _espNowRemoteResult.value = o.output
+                _espNowRemoteError.value = null
+                _espNowRemoteLate.value = false
             }
         }
     }
@@ -1508,14 +2070,16 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         _espNowRemoteBusy.value = false
         _espNowRemoteError.value = null
         _espNowRemoteResult.value = null
+        _espNowRemoteLate.value = false
         espNowRemoteReqId = 0L
     }
 
     // --- ESP-NOW remote file browser ---
 
-    /** Browse a peer's directory: run `files json "<path>"` on it via espnowremote. The result
-     *  arrives through the espnowmessages feed reqId-matched and is assembled on the empty page
-     *  (see [completeEspNowFilesIfReady]); it parses with the local [FileListing] parser. Requires
+    /** Browse a peer's directory: `espnowremote json <mac> <user> <pass> files json "<path>"` (the
+     *  first json is the gateway's flag, the second the peer's command). The result arrives through
+     *  the espnowmessages feed reqId-matched and is assembled on the empty page (see
+     *  [completeEspNowFilesIfReady]); it parses with the local [FileListing] parser. Requires
      *  ESP-NOW encryption + the peer's credentials (same as a remote command). */
     fun browseEspNowFiles(mac: String, user: String, pass: String, path: String) {
         if (connectionState.value !is ConnectionState.Ready || mac.isEmpty()) return
@@ -1524,9 +2088,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         _espNowFilesPath.value = path
         _espNowFilesListing.value = null
         _espNowFilesError.value = null
-        _espNowFilesBusy.value = true
         espNowFilesReqId = 0L
-        ble.sendCaptured("espnowremote $mac $user $pass files json ${q(path)}", TAG_EN_FILES_ACK)
+        val built = com.hardwareone.console.ble.EspNowRemote.browse(mac, user, pass, path)
+        if (built.line == null) { _espNowFilesError.value = built.error; return }
+        _espNowFilesBusy.value = true
+        ble.sendCaptured(built.line, TAG_EN_FILES_ACK)
     }
 
     fun openEspNowDir(mac: String, name: String) =
@@ -1546,97 +2112,161 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         _espNowFetchStatus.value = null
         espNowFetchTarget = ""
         espNowFetchMac = ""
+        espNowFetchReqId = 0L
+        espNowFetchEpoch++
     }
 
-    /** Download a peer file onto THIS (gateway) device via `espnowfetch`. [name] is an entry in the
-     *  currently-browsed directory; it lands at /espnow/received/<peerMacToken>/<name>. Uses the
-     *  same credentials the browse was opened with. */
-    fun fetchEspNowFile(mac: String, name: String) {
+    /** Download a peer file onto THIS (gateway) device via `espnowfetch json`. [name] is an entry in
+     *  the currently-browsed directory; it lands at /espnow/received/<peerMacToken>/<name>. Uses the
+     *  same credentials the browse was opened with. [sizeBytes] (from the listing) refuses a file
+     *  over the transfer limit up front and sizes the deadline. */
+    fun fetchEspNowFile(mac: String, name: String, sizeBytes: Long? = null) {
         if (connectionState.value !is ConnectionState.Ready || mac.isEmpty() || name.isEmpty()) return
         if (_espNowFetchBusy.value) return // one transfer at a time
+        val limits = com.hardwareone.console.ble.EspNowRemote
+        if (name.toByteArray(Charsets.UTF_8).size > limits.MAX_FILE_NAME_BYTES) {
+            _espNowFetchStatus.value = "Error: '$name' has a name over ${limits.MAX_FILE_NAME_BYTES} bytes; a transfer cannot carry it. Rename it on the device."
+            return
+        }
+        if (sizeBytes != null && sizeBytes > limits.MAX_FILE_BYTES) {
+            _espNowFetchStatus.value = "Error: '$name' is $sizeBytes bytes; ESP-NOW transfers files up to 4 MB."
+            return
+        }
         val path = joinPath(_espNowFilesPath.value, name)
+        val gatewayName = _espNowDeviceInfo.value?.name.orEmpty()
+        val built = limits.fetch(mac, espNowFilesUser, espNowFilesPass, path, gatewayName)
+        if (built.line == null) { _espNowFetchStatus.value = "Error: ${built.error}"; return }
         espNowFetchMac = mac
         espNowFetchTarget = name
+        espNowFetchReqId = 0L
+        val epoch = ++espNowFetchEpoch
         _espNowFetchBusy.value = true
         _espNowFetchStatus.value = "Fetching $name…"
-        ble.sendCaptured("espnowfetch $mac $espNowFilesUser $espNowFilesPass ${q(path)}", TAG_EN_FETCH_ACK)
-    }
-
-    private fun onEspNowFetchAck(text: String, timedOut: Boolean) {
-        if (timedOut) { _espNowFetchBusy.value = false; _espNowFetchStatus.value = "Timed out sending fetch."; return }
-        val ack = com.hardwareone.console.ble.EspNowAck.parse(text)
-        if (ack == null) { _espNowFetchBusy.value = false; _espNowFetchStatus.value = "Bad reply."; return }
-        if (!ack.ok) { _espNowFetchBusy.value = false; _espNowFetchStatus.value = ack.error ?: "Fetch failed."; return }
-        // The terminal type:4/5 event arrives via the feed (handled in onEspNowFeedMessages). Binary
-        // transfers have no progress events, so just bound the spinner; a late event still updates the
-        // status (espNowFetchTarget stays set until the next fetch).
-        val target = espNowFetchTarget
+        ble.sendCaptured(built.line, TAG_EN_FETCH_ACK)
+        // No progress events for a transfer: the deadline grows with the file size (4 MB ≈ 9 min).
+        val deadline = ESPNOW_FETCH_BASE_MS + (sizeBytes ?: limits.MAX_FILE_BYTES) * 1_000 / ESPNOW_FETCH_BYTES_PER_SEC
         viewModelScope.launch {
-            kotlinx.coroutines.delay(60_000)
-            if (_espNowFetchBusy.value && espNowFetchTarget == target) {
+            kotlinx.coroutines.delay(deadline)
+            if (_espNowFetchBusy.value && espNowFetchEpoch == epoch) {
                 _espNowFetchBusy.value = false
-                _espNowFetchStatus.value = "No completion event for $target after 60s — check the device's /espnow/received folder."
+                _espNowFetchStatus.value = "No result for $name after ${deadline / 1000} s. Check the device's " +
+                    "/espnow/received/${espNowFetchMac.replace(":", "").uppercase()}/ folder."
             }
         }
     }
 
-    /** Scan a freshly-paged feed for the fetch outcome (correlate by peer + filename). Two ways a
-     *  fetch can end: a terminal transfer event (type 4 received-ok / type 5 received-failed), OR — when
-     *  the sender refuses up front (e.g. the file exceeds the device's transfer cap) — a plain-text
-     *  command-result verdict. The firmware owns that decision and writes the reason in plain English
-     *  ("Error: '…' is N bytes — exceeds the 128 KB … limit; not sent"); we just surface it verbatim
-     *  instead of spinning to the 60s timeout. Per contract, failure verdicts begin with "Error". */
+    private fun onEspNowFetchAck(text: String, timedOut: Boolean) {
+        if (timedOut) { _espNowFetchBusy.value = false; _espNowFetchStatus.value = "Error: " + failureOr("No answer from the gateway."); return }
+        val ack = com.hardwareone.console.ble.EspNowAck.parse(text)
+        if (ack == null) { _espNowFetchBusy.value = false; _espNowFetchStatus.value = "Error: Bad reply."; return }
+        if (!ack.ok) {
+            _espNowFetchBusy.value = false
+            _espNowFetchStatus.value = "Error: " + com.hardwareone.console.ble.EspNowAck.describe(ack.error ?: "")
+            return
+        }
+        // The acknowledgement's reqId is also the reqId of the terminal result row (Stored /
+        // Error … not stored / Unknown, or an outcome row): completion is matched on it.
+        espNowFetchReqId = ack.reqId
+        espNowIssuedReqIds.add(ack.reqId)
+        if (ack.queued) _espNowFetchStatus.value = "Fetching $espNowFetchTarget (waiting for the session to open)…"
+        pollEspNowFeed()
+    }
+
+    /** The fetch's result row (see [com.hardwareone.console.ble.EspNowFetchOutcome]). It stays armed
+     *  after the end so a late result (after "No result") still updates the status. */
+    private fun checkEspNowFetchResult() {
+        if (espNowFetchReqId == 0L) return
+        val o = com.hardwareone.console.ble.EspNowFetchOutcome.of(espNowRecords.values, espNowFetchReqId)
+        val status = when (o.kind) {
+            com.hardwareone.console.ble.EspNowFetchOutcome.Kind.PENDING -> return
+            com.hardwareone.console.ble.EspNowFetchOutcome.Kind.STORED ->
+                "Saved to /espnow/received/${espNowFetchMac.replace(":", "").uppercase()}/  (${o.text})"
+            com.hardwareone.console.ble.EspNowFetchOutcome.Kind.FAILED ->
+                if (o.text.startsWith("Error")) o.text else "Error: ${o.text}"
+            com.hardwareone.console.ble.EspNowFetchOutcome.Kind.UNKNOWN -> o.text
+            // Not the end of a long transfer: its result may still come, shown as late.
+            com.hardwareone.console.ble.EspNowFetchOutcome.Kind.NO_RESULT -> "${o.text} The file may still arrive."
+        }
+        _espNowFetchStatus.value = status
+        _espNowFetchBusy.value = false
+        espNowFetchEpoch++ // the size deadline is moot now
+    }
+
+    /** The local receive event (type 4/5, reqId 0, matched by file name): this device stored the
+     *  file, or failed to. The result row usually follows with the peer's view; either ends it. */
     private fun checkEspNowFetchEvent(msgs: List<com.hardwareone.console.ble.EspNowMessages.Message>) {
-        if (espNowFetchTarget.isEmpty()) return
+        if (espNowFetchTarget.isEmpty() || !_espNowFetchBusy.value) return
         for (m in msgs) {
-            if (m.sent) continue
-            if (!m.msg.contains(espNowFetchTarget)) continue
+            if (m.sent || !m.mac.equals(espNowFetchMac, ignoreCase = true)) continue
             val status = when {
-                m.type == 4 -> "Saved to /espnow/received/${espNowFetchMac.replace(":", "").uppercase()}/$espNowFetchTarget"
-                m.type == 5 -> "Failed to receive $espNowFetchTarget"
-                // Sender-side refusal: no transfer ever started, so this verdict is the only signal.
-                m.msg.trimStart().startsWith("Error", ignoreCase = true) -> m.msg.trim()
-                else -> null // e.g. "File sent successfully …" echo — not terminal; await the type:4 event
+                m.type == com.hardwareone.console.ble.EspNowMessages.TYPE_FILE_RECV_OK && m.msg.endsWith(": $espNowFetchTarget") ->
+                    "Saved to /espnow/received/${espNowFetchMac.replace(":", "").uppercase()}/$espNowFetchTarget"
+                m.type == com.hardwareone.console.ble.EspNowMessages.TYPE_FILE_RECV_FAILED && m.msg.endsWith(": $espNowFetchTarget") ->
+                    "Error: Failed to receive $espNowFetchTarget"
+                else -> null
             } ?: continue
             _espNowFetchStatus.value = status
             _espNowFetchBusy.value = false
-            espNowFetchTarget = ""
+            espNowFetchEpoch++
             return
         }
     }
 
     private fun onEspNowFilesAck(text: String, timedOut: Boolean) {
-        if (timedOut) { _espNowFilesBusy.value = false; _espNowFilesError.value = "Timed out sending."; return }
+        if (timedOut) { _espNowFilesBusy.value = false; _espNowFilesError.value = failureOr("No answer from the gateway."); return }
         val ack = com.hardwareone.console.ble.EspNowAck.parse(text)
         if (ack == null) { _espNowFilesBusy.value = false; _espNowFilesError.value = "Bad reply."; return }
-        if (!ack.ok) { _espNowFilesBusy.value = false; _espNowFilesError.value = ack.error ?: "Failed."; return }
+        if (!ack.ok) {
+            _espNowFilesBusy.value = false
+            _espNowFilesError.value = com.hardwareone.console.ble.EspNowAck.describe(ack.error ?: "")
+            return
+        }
         espNowFilesReqId = ack.reqId
         espNowIssuedReqIds.add(ack.reqId) // so the listing's records are routed to Files, not chat
-        // A directory listing is small (a few pages), so a flat deadline is enough — unlike the
-        // command runner's progress-based watchdog (memreport floods many pages).
+        espNowFilesLastProgressMs = android.os.SystemClock.elapsedRealtime()
+        pollEspNowFeed()
+        // Backstop above the firmware's timers (it reports No answer / No result itself).
         val reqId = ack.reqId
         viewModelScope.launch {
-            kotlinx.coroutines.delay(8_000)
-            if (_espNowFilesBusy.value && espNowFilesReqId == reqId && _espNowFilesListing.value == null) {
-                _espNowFilesBusy.value = false
-                _espNowFilesError.value = "No response from peer."
+            while (_espNowFilesBusy.value && espNowFilesReqId == reqId) {
+                kotlinx.coroutines.delay(1_000)
+                if (!_espNowFilesBusy.value || espNowFilesReqId != reqId) break
+                if (android.os.SystemClock.elapsedRealtime() - espNowFilesLastProgressMs > ESPNOW_REMOTE_BACKSTOP_MS) {
+                    // Whatever text came is the best reason there is.
+                    val got = com.hardwareone.console.ble.EspNowRemoteOutcome.of(espNowRecords.values, reqId).output.trim()
+                    _espNowFilesError.value = got.ifEmpty { "No reply for this request (the gateway may have dropped it)." }
+                    _espNowFilesBusy.value = false
+                    break
+                }
             }
         }
     }
 
-    /** On the feed's empty-page terminator, assemble the reqId-matched records into the complete
-     *  `files json` and parse it. No-op until the result has actually paged in. */
-    private fun completeEspNowFilesIfReady() {
+    /** Assemble the reqId-matched rows into the complete `files json` and parse it. An outcome row
+     *  (Busy, Refused, No answer, No result) or a failure reply (a refused login, a bad path) ends
+     *  the listing with that reason at once; JSON is parsed on the empty-page terminator
+     *  ([caughtUp]) so a chunked listing is whole. */
+    private fun completeEspNowFilesIfReady(caughtUp: Boolean) {
         if (!_espNowFilesBusy.value || espNowFilesReqId == 0L) return
-        val recs = espNowRecords.values
-            .filter { !it.sent && it.reqId == espNowFilesReqId }
-            .sortedBy { it.seq }
-        if (recs.isEmpty()) return // result hasn't arrived yet — wait for the next empty page
-        // The reqId tags both the JSON (now stored as chunked piece/of records that share the reqId)
-        // AND the peer's "[CMD] … -> OK" echo line. Concatenate the chunks in seq order, then pull
-        // the balanced JSON object out — robust to the echo sitting before/after and to trailing junk.
-        val assembled = recs.joinToString("") { it.msg }
-        if (!assembled.contains('{')) return // JSON hasn't started arriving — wait
+        val o = com.hardwareone.console.ble.EspNowRemoteOutcome.of(espNowRecords.values, espNowFilesReqId)
+        if (o.kind == com.hardwareone.console.ble.EspNowRemoteOutcome.Kind.PENDING) return
+        if (o.isFailure) {
+            _espNowFilesError.value = o.text.trim()
+            _espNowFilesBusy.value = false
+            return
+        }
+        val assembled = o.output
+        if (!assembled.contains('{')) {
+            // No JSON: a text reply is the peer's reason (e.g. its login refused the account).
+            if (CommandReply.isTextFailure(assembled) || CommandReply.firstLine(assembled).startsWith("Authentication")) {
+                _espNowFilesError.value = CommandReply.failureReason(assembled)
+                _espNowFilesBusy.value = false
+            }
+            return // otherwise wait for the JSON (or the backstop, which shows this text)
+        }
+        if (!caughtUp) return
+        // The reqId may tag an output line before/after the JSON (now stored as chunked piece/of
+        // records that share the reqId): pull the balanced JSON object out.
         val json = extractJsonObject(assembled)
         if (json == null) {
             _espNowFilesError.value = "Couldn't read the folder listing (result was truncated or malformed)."
@@ -1676,30 +2306,82 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         return null // never closed — truncated/incomplete
     }
 
-    // --- ESP-NOW management + this-device config (text setters; reload after) ---
+    // --- ESP-NOW management + this-device config (text setters with their verdict; reload after) ---
 
-    fun unpairEspNow(mac: String) { if (connectionState.value is ConnectionState.Ready) ble.sendCommand("espnowunpair $mac") }
-    fun forgetEspNow(mac: String) { if (connectionState.value is ConnectionState.Ready) ble.sendCommand("espnowforget $mac") }
-    fun pairEspNow(mac: String, name: String, secure: Boolean) {
+    /**
+     * Unpair (`espnowunpair <mac>`): the full teardown since firmware 1.0 (crypto identity, bond
+     * caches, master pin, sensor leases), and it ends a bond with that device. Needs a super admin.
+     * [onDone] runs only when the device accepted it.
+     */
+    fun unpairEspNow(mac: String, onDone: () -> Unit) = espNowTeardown("espnowunpair $mac", onDone)
+
+    /**
+     * Revoke (`espnowrevoke <mac>`): unpair, then refuse the device (also by its key) until
+     * `espnowunrevoke`. Needs a super admin. The mesh passphrases it knew must be changed after.
+     */
+    fun revokeEspNow(mac: String, onDone: () -> Unit) = espNowTeardown("espnowrevoke $mac", onDone)
+
+    private fun espNowTeardown(cmd: String, onDone: () -> Unit) {
         if (connectionState.value !is ConnectionState.Ready) return
-        ble.sendCommand((if (secure) "espnowpairsecure " else "espnowpair ") + "$mac ${q(name)}")
-        viewModelScope.launch { kotlinx.coroutines.delay(500); refreshEspNowPeers() }
+        viewModelScope.launch {
+            val reply = awaitVerdict(cmd, timeoutMs = 6_000)
+            when {
+                reply == null -> showLocalNotice(
+                    "No answer", "The device did not confirm '${cmd.substringBefore(' ')}'. Check the paired list.",
+                    DeviceNotification.Level.WARNING,
+                )
+                reply.refused -> noteRefusal(cmd, refusalLine(reply.line!!))
+                else -> onDone()
+            }
+            refreshEspNowPeers()
+            loadEspNowBond()
+        }
     }
 
-    private fun espNowSetter(command: String) {
-        if (connectionState.value !is ConnectionState.Ready) return
-        ble.sendCommand(command)
-        viewModelScope.launch { kotlinx.coroutines.delay(400); loadEspNow() }
+    /** A setter with its verdict: a refusal goes to the banner; [toggle] treats "already
+     *  running/stopped" as done. The page re-reads after either way. */
+    private fun espNowSetter(command: String, toggle: Boolean = false) {
+        sendChecked(command, toggle = toggle, onDone = { loadEspNow() })
     }
-    fun setEspNowName(v: String) = espNowSetter("espnowsetname ${q(v)}")
-    fun setEspNowFriendlyName(v: String) = espNowSetter("espnowfriendlyname ${if (v.isEmpty()) "clear" else q(v)}")
-    fun setEspNowRoom(v: String) = espNowSetter("espnowroom ${if (v.isEmpty()) "clear" else q(v)}")
-    fun setEspNowZone(v: String) = espNowSetter("espnowzone ${if (v.isEmpty()) "clear" else q(v)}")
-    fun setEspNowTags(v: String) = espNowSetter("espnowtags ${if (v.isEmpty()) "clear" else q(v)}")
+
+    private fun espNowMetaSetter(verb: String, v: String) {
+        val arg = setterArg(v)
+        if (arg == null) {
+            showLocalNotice("Not sent", "A value with a double quote in it cannot be sent.", DeviceNotification.Level.WARNING)
+            return
+        }
+        espNowSetter("$verb $arg")
+    }
+
+    /** `devicename <v>` (admin): one name for ESP-NOW, Bluetooth and Wi-Fi. Checked here against
+     *  the firmware's rule first; the device's own refusal still shows if it differs. */
+    fun setEspNowName(v: String) {
+        com.hardwareone.console.ble.DeviceName.check(v)?.let {
+            showLocalNotice("Device name not valid", it, DeviceNotification.Level.WARNING)
+            return
+        }
+        espNowSetter("devicename $v")
+    }
+    fun setEspNowFriendlyName(v: String) = espNowMetaSetter("espnowfriendlyname", v)
+    fun setEspNowRoom(v: String) = espNowMetaSetter("espnowroom", v)
+    fun setEspNowZone(v: String) = espNowMetaSetter("espnowzone", v)
+    fun setEspNowTags(v: String) = espNowMetaSetter("espnowtags", v)
     fun setEspNowStationary(on: Boolean) = espNowSetter("espnowstationary ${if (on) "1" else "0"}")
     fun setEspNowMode(mode: String) = espNowSetter("espnowmode $mode")
     fun setEspNowMeshRole(role: String) = espNowSetter("espnowmeshrole $role")
-    fun setEspNowEnabled(on: Boolean) = espNowSetter(if (on) "openespnow" else "closeespnow")
+    /** Start/stop ESP-NOW now (`openespnow`/`closeespnow`); "already running/stopped" is a no-op.
+     *  A synchronous start over Bluetooth can take a few seconds, hence the longer wait. */
+    fun setEspNowEnabled(on: Boolean) {
+        val cmd = if (on) "openespnow" else "closeespnow"
+        if (connectionState.value !is ConnectionState.Ready) return
+        viewModelScope.launch {
+            val reply = awaitVerdict(cmd, timeoutMs = 10_000)?.takeIf { it.refused }?.line
+            if (reply != null && !CommandReply.isAlreadyInState(reply)) {
+                noteRefusal(cmd, refusalLine(reply))
+            }
+            loadEspNow()
+        }
+    }
 
     // --- Sensors page ----------------------------------------------------------------
 
@@ -1726,15 +2408,27 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         ble.sendCaptured("sensors json brief", TAG_SENSORS)
     }
 
-    /** id → per-sensor `<x>read json` command (firmware sensor contract). */
-    private fun sensorReadCommand(id: String): String? = when (id) {
+    /**
+     * id → per-sensor `<x>read json` command (firmware sensor contract). [name] matters only for
+     * `input`, one id over several build-time devices (System_I2C.cpp, sensors json): each has
+     * its own read verb (a GT911 touch build's is `touchread`).
+     */
+    private fun sensorReadCommand(id: String, name: String): String? = when (id) {
+        "input" -> when {
+            name.contains("gamepad", ignoreCase = true) -> "gamepadread json"
+            name.contains("rotary encoder", ignoreCase = true) -> "gpioencoderread" // JSON only, no argument
+            name.contains("IMU", ignoreCase = true) -> "imuinputread json"
+            // GT911 builds ("GT911 single touch"): `touchread` answers JSON only, no argument
+            // ({"connected","valid","down","x","y","sequence"}, HAL_Input.cpp).
+            name.contains("touch", ignoreCase = true) || name.contains("GT911", ignoreCase = true) -> "touchread"
+            else -> null // the brief's state is all there is
+        }
         "imu" -> "imuread json"
         "tof" -> "tofread json"
         "gps" -> "gpsread json"
         "presence" -> "presenceread json"
         "fmradio" -> "fmradioread json"
         "rtc" -> "rtcread json"
-        "input" -> "gamepadread json"
         "apds" -> "apdsread json"
         "thermal" -> "thermalread json"
         "mic" -> "micread json"
@@ -1766,7 +2460,10 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleSensor(id: String, enable: Boolean) {
         // Optimistic local flip so the switch responds instantly; the next poll reconciles.
         _sensors.value = _sensors.value?.map { if (it.id == id) it.copy(enabled = enable) else it }
-        ble.sendCommand(enableCommandFor(id, enable))
+        // `openimu` while open / `closeimu` while closed answers `Error: … already running` /
+        // `… not running`: that is the state asked for, so it is not reported. Any other refusal
+        // (role, hardware) is, and the re-poll puts the switch back.
+        sendChecked(enableCommandFor(id, enable), toggle = true)
         viewModelScope.launch {
             kotlinx.coroutines.delay(900) // give the firmware a moment to apply, then confirm
             refreshSensors()
@@ -1785,7 +2482,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Run a per-sensor action verb (e.g. `fmradiotune 101.5`), then re-poll to reflect it. */
     fun sensorAction(command: String) {
-        ble.sendCommand(command)
+        sendChecked(command)
         viewModelScope.launch {
             kotlinx.coroutines.delay(700)
             refreshSensors()
@@ -1795,7 +2492,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     private fun onSensorsCapture(text: String, timedOut: Boolean) {
         _sensorsLoading.value = false
         if (timedOut || text.isBlank()) {
-            if (_sensors.value == null) _sensorsError.value = "No response from device."
+            if (_sensors.value == null) _sensorsError.value = failureOr("No response from device.")
             return
         }
         val snapshot = com.hardwareone.console.ble.SensorSnapshot.parse(text)
@@ -1825,7 +2522,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         // an old firmware that inlines data in the brief isn't re-fetched redundantly.
         for (e in snapshot.sensors) {
             if (e.connected && e.enabled && !e.hasData) {
-                sensorReadCommand(e.id)?.let { ble.sendCaptured(it, TAG_SENSOR_READ + e.id) }
+                sensorReadCommand(e.id, e.name)?.let { ble.sendCaptured(it, TAG_SENSOR_READ + e.id) }
             }
         }
     }
@@ -1846,16 +2543,21 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Set one control: `<key> <token>` (case-insensitive on the device). [token] is already
-     * formatted by the UI (e.g. "on"/"off", "500", "0.2", an enum value). Re-fetches the module
-     * shortly after so the displayed value reflects the firmware's validated result.
+     * Set one control: `<cmd> <value>`, where `cmd` is the row's own set command from
+     * `controls json` — never its JSON `key`, which often names no command or a different one
+     * (System_Settings.cpp). [value] is already formatted by the UI ("on"/"off", "500", "0.2", an
+     * enum value). A refused value raises the device's reason as a notice; the module is
+     * re-fetched after the verdict so the row shows the firmware's validated value.
      */
-    fun setControl(moduleId: String, key: String, token: String) {
-        ble.sendCommand("$key $token")
-        viewModelScope.launch {
-            kotlinx.coroutines.delay(700)
-            loadControls(moduleId)
+    fun setControl(moduleId: String, key: String, value: String) {
+        val entry = _controls.value[moduleId]?.entries?.firstOrNull { it.key == key } ?: return
+        val cmd = entry.cmd ?: return // not settable: the row renders read-only
+        val arg = CommandReply.token(value) ?: run {
+            showLocalNotice("Can't set ${entry.label}", "A value can't contain a double quote (\").",
+                DeviceNotification.Level.WARNING)
+            return
         }
+        sendChecked("$cmd $arg", onDone = { loadControls(moduleId) })
     }
 
     private fun onControlModulesCapture(text: String) {
@@ -1905,7 +2607,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         if (timedOut) {
             _fileListing.value = com.hardwareone.console.ble.FileListing(
                 false, 0, emptyList(),
-                "No reply — the file browser needs the Secure Channel and an admin login.",
+                failureOr("No reply — the file browser needs the Secure Channel and an admin login."),
             )
             return
         }
@@ -1967,7 +2669,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onFileReadCapture(text: String, timedOut: Boolean) {
         if (fileOpCancelled) return
-        if (timedOut) { failRead("File read timed out."); return }
+        if (timedOut) { failRead(failureOr("File read timed out.")); return }
         val r = com.hardwareone.console.ble.FileReadChunk.parse(text)
             ?: run { failRead("Unexpected file-read reply."); return }
         if (!r.success) { failRead("Read failed: ${r.error}"); return }
@@ -2065,7 +2767,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onFileWriteCapture(text: String, timedOut: Boolean) {
         if (fileOpCancelled) return
-        if (timedOut) { failWrite("Upload timed out."); return }
+        if (timedOut) { failWrite(failureOr("Upload timed out.")); return }
         val r = com.hardwareone.console.ble.FileWriteResult.parse(text)
             ?: run { failWrite("Bad write reply."); return }
         if (!r.success) {
@@ -2221,23 +2923,6 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         ble.sendCaptured("otastatus json", TAG_OTA_STATUS, OTA_STATUS_TIMEOUT_MS)
     }
 
-    /** Store the recovery-only WPA2/HTTP fallback credential; never persist or console-log it. */
-    fun setOtaRecoveryPassword(value: String) {
-        if (!otaSessionReady()) return
-        if (value.length !in 12..63 || value.any { it.code !in 0x20..0x7e }) {
-            _ota.value = _ota.value.copy(error = "Recovery password must be 12–63 printable ASCII characters.")
-            return
-        }
-        _ota.value = _ota.value.copy(
-            step = OtaStep.SETTING_RECOVERY_PASSWORD,
-            message = "Saving the recovery fallback credential on the device…",
-            error = null,
-        )
-        // Deliberately bypass ConsoleViewModel.send(): credentials must never enter the log/history.
-        ble.sendCommand("otapin $value")
-        ble.sendCaptured("otastatus json", TAG_OTA_CREDENTIAL, OTA_STATUS_TIMEOUT_MS)
-    }
-
     fun startOtaInstall() {
         val bundle = _ota.value.bundle ?: run {
             _ota.value = _ota.value.copy(error = "Choose a valid .hw1ota package first.")
@@ -2253,7 +2938,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             status.board != bundle.board || status.layout != bundle.layout -> failOta(
                 "Package is ${bundle.board} / ${bundle.layout}; device is ${status.board} / ${status.layout}.",
             )
-            !status.recoveryCredentialConfigured -> failOta("Set the recovery fallback password before installing.")
+            // `otapin` is refused over Bluetooth by design: it is set on the USB serial console.
+            !status.recoveryCredentialConfigured -> failOta("Set the recovery fallback password first, on the USB serial console with otapin.")
             status.resultPending -> failOta("A prior OTA result must be reviewed and acknowledged before another update.")
             status.phase !in OTA_STARTABLE_PHASES -> failOta("Device OTA state is '${status.phase}', so a new update cannot be started.")
             else -> {
@@ -2327,6 +3013,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onOtaWriteCapture(tag: String, text: String, timedOut: Boolean) {
         if (fileOpCancelled) return
+        // A refusal is the device's answer, not a lost frame: re-asking would only repeat it.
+        activeFailure?.let { failOta("Device refused the Bluetooth OTA step: $it"); return }
         if (timedOut || text.isBlank()) {
             // A checkpoint is a pure query, and the device's accepted offset is
             // authoritative, so a lost one is always safe to ask again. It can be
@@ -2503,7 +3191,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 ensureOtaReconnect()
             } else {
-                failOta("No JSON OTA status reply. Log in with a superadmin account and confirm this device has OTA-layout firmware.")
+                failOta(failureOr("No JSON OTA status reply. Log in with a superadmin account and confirm this device has OTA-layout firmware."))
             }
             return
         }
@@ -2525,7 +3213,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                 val message = when {
                     !status.available -> "Native recovery OTA is unavailable on this firmware."
                     status.resultPending -> "A prior OTA result is waiting for acknowledgement."
-                    !status.recoveryCredentialConfigured -> "Set a recovery fallback password before installing."
+                    !status.recoveryCredentialConfigured -> "Set a recovery fallback password on the USB serial console (otapin) before installing."
                     bundle == null -> "Device is ready. Choose a signed .hw1ota package stored on this phone."
                     else -> "Device and package are ready for secure Bluetooth staging."
                 }
@@ -2536,15 +3224,6 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                     else -> OtaStep.IDLE
                 }
                 _ota.value = _ota.value.copy(step = next, message = message, error = null)
-            }
-            TAG_OTA_CREDENTIAL -> {
-                if (status.recoveryCredentialConfigured) {
-                    _ota.value = _ota.value.copy(
-                        step = if (bundle != null) OtaStep.READY else OtaStep.IDLE,
-                        message = "Recovery fallback password is configured. It is not stored by the app.",
-                        error = null,
-                    )
-                } else failOta("The device did not store the recovery fallback password.")
             }
             TAG_OTA_STAGED -> {
                 if (status.phase == "requested" && status.candidateStaged) armOtaUpdate()
@@ -2714,7 +3393,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun fileVerb(command: String) {
         if (connectionState.value !is ConnectionState.Ready) return
-        ble.sendCommand(command)
+        sendChecked(command)
         viewModelScope.launch { kotlinx.coroutines.delay(500); loadFiles(_filesPath.value) }
     }
 
@@ -2736,6 +3415,9 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     private var mediaReadPath = ""
     private var mediaReadOffset = 0L
+    /** Re-asks of the current window because its raw body was missing; bounded so a link that
+     *  keeps losing bodies fails the read instead of looping. */
+    private var mediaRawRetries = 0
     private var mediaReadPurpose = MEDIA_READ_NONE
     private var mediaReadName = ""
     private val mediaReadBuf = java.io.ByteArrayOutputStream()
@@ -2744,16 +3426,16 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     private fun mediaReady() = connectionState.value is ConnectionState.Ready
 
     /** Send a text-reply device verb, then re-read state shortly so the UI reflects the result. */
-    private fun mediaVerb(command: String, after: () -> Unit) {
+    private fun mediaVerb(command: String, toggle: Boolean = false, after: () -> Unit) {
         if (!mediaReady()) return
-        ble.sendCommand(command)
+        sendChecked(command, toggle = toggle, onFailure = { _mediaError.value = describeFailure(it) })
         viewModelScope.launch { kotlinx.coroutines.delay(500); after() }
     }
 
     // Camera ---------------------------------------------------------------------------
     fun refreshCameraStatus() { if (mediaReady()) ble.sendCaptured("cameraread", TAG_CAM_STATUS) }
-    fun openCamera() = mediaVerb("opencamera") { refreshCameraStatus() }
-    fun closeCamera() = mediaVerb("closecamera") { refreshCameraStatus() }
+    fun openCamera() = mediaVerb("opencamera", toggle = true) { refreshCameraStatus() }
+    fun closeCamera() = mediaVerb("closecamera", toggle = true) { refreshCameraStatus() }
 
     /** List saved photos on both stores (each reply updates only its own location's items). */
     fun loadGallery() {
@@ -2771,7 +3453,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         if (!mediaReady() || _mediaBusy.value) return
         _mediaError.value = null
         _mediaBusy.value = true
-        ble.sendCommand("camerasave")
+        sendChecked("camerasave", onFailure = { _mediaError.value = describeFailure(it) })
         viewModelScope.launch {
             kotlinx.coroutines.delay(1500) // capture + JPEG flash-write takes a beat
             _mediaBusy.value = false
@@ -2795,11 +3477,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     // Microphone -----------------------------------------------------------------------
     fun refreshMicStatus() { if (mediaReady()) ble.sendCaptured("micread json", TAG_MIC_STATUS) }
     fun pollMicLevel() { if (mediaReady()) ble.sendCaptured("miclevel json", TAG_MIC_LEVEL) }
-    fun openMic() = mediaVerb("openmic") { refreshMicStatus() }
-    fun closeMic() = mediaVerb("closemic") { refreshMicStatus() }
+    fun openMic() = mediaVerb("openmic", toggle = true) { refreshMicStatus() }
+    fun closeMic() = mediaVerb("closemic", toggle = true) { refreshMicStatus() }
     fun loadRecordings() { if (mediaReady()) ble.sendCaptured("miclist json", TAG_MIC_LIST) }
     fun startRecording() = mediaVerb("micrecord start") { refreshMicStatus() }
-    fun stopRecording() = mediaVerb("micrecord stop") { refreshMicStatus(); loadRecordings() }
+    fun stopRecording() = mediaVerb("micrecord stop", toggle = true) { refreshMicStatus(); loadRecordings() }
     fun playRecording(item: RecordingItem) = startMediaRead(item.filename, item.candidates, MEDIA_READ_AUDIO)
     fun deleteRecording(item: RecordingItem) = mediaVerb("micdelete ${q(item.filename)}") { loadRecordings() }
     fun clearAudioClip() { _audioClip.value = null }
@@ -2815,12 +3497,14 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         mediaReadPurpose = purpose
         mediaReadPath = first
         mediaReadOffset = 0L
+        mediaRawRetries = 0
         mediaReadBuf.reset()
         _mediaError.value = null
         _mediaBusy.value = true
         requestMediaWindow()
     }
 
+    // Same raw-binary path as requestMapWindow: the body comes with this request's own reply.
     private fun requestMediaWindow() {
         ble.sendCaptured("fileread ${q(mediaReadPath)} $mediaReadOffset $MEDIA_READ_WINDOW bin", TAG_MEDIA_READ)
     }
@@ -2839,9 +3523,24 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         if (r.offset != mediaReadOffset || (r.path.isNotEmpty() && r.path != mediaReadPath)) {
             requestMediaWindow(); return
         }
-        val bytes = if (r.enc == "b64")
-            runCatching { android.util.Base64.decode(r.data, android.util.Base64.DEFAULT) }.getOrDefault(ByteArray(0))
-        else r.data.toByteArray(Charsets.UTF_8)
+        val bytes = when (r.enc) {
+            // `bin` over a confidential session (the Secure Channel, or the phone link, which is
+            // always one): the window's bytes came as this request's raw `out` body.
+            "raw" -> if (r.len == 0) ByteArray(0) else {
+                val body = activeBinary
+                if (body == null || body.size != r.len) {
+                    // Body dropped or size-mismatched: ask for the same window again rather than
+                    // append a short or garbled chunk.
+                    if (++mediaRawRetries > MEDIA_RAW_RETRIES) mediaReadFail("The file's data did not arrive.")
+                    else requestMediaWindow()
+                    return
+                }
+                body
+            }
+            "b64" -> runCatching { android.util.Base64.decode(r.data, android.util.Base64.DEFAULT) }.getOrDefault(ByteArray(0))
+            else -> r.data.toByteArray(Charsets.UTF_8)
+        }
+        mediaRawRetries = 0
         mediaReadBuf.write(bytes)
         mediaReadOffset += r.len
         if (r.eof || r.len == 0) {
@@ -2914,7 +3613,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         _mapsBusy.value = false
         if (timedOut || text.isBlank()) {
             if (_mapInfo.value == null) {
-                _mapsError.value = "No reply to `map json` — this firmware may not include Maps."
+                _mapsError.value = failureOr("No reply to `map json` — this firmware may not include Maps.")
             }
             return
         }
@@ -3039,13 +3738,10 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // One map-read window request. `bin` asks the device to ship the chunk as a raw binary
-    // Secure-Channel frame (no base64) followed by a JSON header (enc:"raw"). A device that
-    // doesn't support it just replies base64 as before, so it's safe to always request.
-    // Clear any held body first: on a retry/re-request an orphan from the timed-out or
-    // cross-claimed prior reply must not be paired with this window's header. The real body
-    // arrives only after this command round-trips, so it always lands after this clear.
+    // message (`@<id> out <len>` + the bytes; no base64) before the JSON reply (enc:"raw"). The
+    // body carries the request's id, so it reaches exactly this window's capture
+    // ([Capture.binary]); a session that is not confidential gets base64 instead.
     private fun requestMapWindow(offset: Long) {
-        ble.clearBinaryBody()
         ble.sendCaptured("fileread ${q(mapReadPath)} $offset $MAP_READ_WINDOW bin", TAG_MAP_READ)
     }
 
@@ -3070,6 +3766,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     private fun onMapReadCapture(text: String, timedOut: Boolean) {
         val purpose = mapReadPurpose
         if (purpose == MAP_READ_NONE) return // cancelled
+        // Refused (not lost): no retry. failMapRead moves a sidecar probe on to the next candidate.
+        activeFailure?.let { failMapRead(it); return }
         if (timedOut) {
             if (purpose == MAP_READ_SIDECAR) {
                 // A timeout (vs. a "not found" reply) means fileread isn't answering this session
@@ -3090,24 +3788,28 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         val r = com.hardwareone.console.ble.FileReadChunk.parse(text)
             ?: run { failMapRead("Unexpected file-read reply."); return }
         if (!r.success) { failMapRead(r.error ?: "Read failed."); return }
-        // Correlation guard: a late reply from a timed-out window (or one cross-claimed from the
-        // Files page's identical loop) must not be appended. Re-request the current window — the
-        // stale reply consumed our armed capture, so just dropping it would stall the transfer.
+        // Correlation guard (defensive: replies are tied to their request by id): a window for
+        // another offset or path must not be appended; re-request the current one.
         if (r.offset != mapReadOffset || (r.path.isNotEmpty() && r.path != mapReadPath)) {
             requestMapWindow(mapReadOffset)
             return
         }
-        mapReadRetried = false
         val bytes: ByteArray = when (r.enc) {
             "raw" -> {
-                // The chunk's bytes arrived as a separate raw binary frame just before this JSON header.
+                // The chunk's bytes arrived as this request's raw `out` body, before this JSON reply.
                 if (r.len == 0) ByteArray(0)
                 else {
-                    val body = ble.consumeBinaryBody()
+                    val body = activeBinary
                     if (body == null || body.size != r.len) {
-                        // Body frame dropped or size-mismatched — re-request this window rather than
-                        // append a short/garbled chunk (mirrors the correlation-guard retry above).
-                        requestMapWindow(mapReadOffset)
+                        // Body frame dropped or size-mismatched — re-request this window once rather
+                        // than append a short/garbled chunk; a body that never arrives ends the read
+                        // (as the media loop does) instead of asking for the same window forever.
+                        if (!mapReadRetried) {
+                            mapReadRetried = true
+                            requestMapWindow(mapReadOffset)
+                        } else {
+                            failMapRead("The map file's data did not arrive.")
+                        }
                         return
                     }
                     body
@@ -3116,6 +3818,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             "b64" -> runCatching { android.util.Base64.decode(r.data, android.util.Base64.DEFAULT) }.getOrDefault(ByteArray(0))
             else -> r.data.toByteArray(Charsets.UTF_8)
         }
+        mapReadRetried = false
         mapReadBuf.write(bytes)
         mapReadOffset += r.len
         if (purpose == MAP_READ_MAP) {
@@ -3210,32 +3913,24 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Collect the `waypoint list` text reply: header "Waypoints (n/16):" then one row per slot.
-     *  On a plaintext link the whole multi-line reply arrives as ONE emission (only the secure
-     *  path line-splits), so every emission is split on '\n' before matching. */
-    private suspend fun scrapeWaypointList(): List<com.hardwareone.console.ble.Waypoint>? =
-        kotlinx.coroutines.coroutineScope {
-            val rows = mutableListOf<com.hardwareone.console.ble.Waypoint>()
-            var expected = -1
-            val collector = launch {
-                ble.incoming.collect { raw ->
-                    for (l in raw.split('\n')) {
-                        val line = l.trimEnd()
-                        if (expected < 0) {
-                            com.hardwareone.console.ble.WaypointText.parseHeader(line)?.let { expected = it }
-                        } else {
-                            com.hardwareone.console.ble.WaypointText.parseRow(line)?.let { rows.add(it) }
-                        }
-                    }
-                }
+    /** The `waypoint list` text reply: header "Waypoints (n/16):" then one row per slot, taken
+     *  from the checked command's own reply lines (so another command's output is never read). */
+    private suspend fun scrapeWaypointList(): List<com.hardwareone.console.ble.Waypoint>? {
+        val reply = awaitReply("waypoint list", timeoutMs = 2_000L)
+        // e.g. `Unknown command: waypoint` on a build without maps.
+        if (reply.line == null || reply.refused) return null
+        val rows = mutableListOf<com.hardwareone.console.ble.Waypoint>()
+        var expected = -1
+        for (l in reply.lines) {
+            val line = l.trimEnd()
+            if (expected < 0) {
+                com.hardwareone.console.ble.WaypointText.parseHeader(line)?.let { expected = it }
+            } else {
+                com.hardwareone.console.ble.WaypointText.parseRow(line)?.let { rows.add(it) }
             }
-            ble.sendCommand("waypoint list")
-            kotlinx.coroutines.withTimeoutOrNull(2_000L) {
-                while (expected < 0 || rows.size < expected) kotlinx.coroutines.delay(50)
-            }
-            collector.cancel()
-            if (expected < 0) null else rows.toList()
         }
+        return if (expected < 0) null else rows.toList()
+    }
 
     private fun refreshWaypointSidecar() {
         val info = _mapInfo.value?.takeIf { it.valid } ?: return
@@ -3261,44 +3956,32 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Send a text-reply map verb and surface its verdict line ("Error: …" always terminal).
-     * Serialized under [mapScrapeMutex] — the console stream has no command↔reply correlation,
-     * so two live scrapes would both claim the first matching line. A reply that outlives its
-     * own scrape's timeout can still be claimed by the next serialized scrape; full correlation
-     * would need a firmware-side reply tag the CLI contract doesn't provide.
+     * Send a text-reply map verb and surface its verdict line: a refusal, else the first line of
+     * its reply that starts with one of [prefixes] (`OK: ` stripped), else the verdict itself.
+     * A checked command (see [awaitReply]): the lines are this command's own reply, by its id.
+     * Serialized under [mapScrapeMutex] so the Maps page runs one verb at a time.
      */
     private suspend fun sendAndScrape(command: String, prefixes: List<String>, timeoutMs: Long): String? =
         mapScrapeMutex.withLock {
-            kotlinx.coroutines.coroutineScope {
-                var result: String? = null
-                val collector = launch {
-                    ble.incoming.collect { raw ->
-                        // Plaintext links deliver multi-line replies as one emission — split first.
-                        for (l in raw.split('\n')) {
-                            // The device wraps successful CLI replies with an "OK: " prefix over BLE,
-                            // so strip it before matching (and for display): otherwise a scrape prefix
-                            // like "Loaded:" never matches "OK: Loaded: …" and every load/unload/
-                            // organize/waypoint reply falls back to a bogus "No reply.".
-                            val line = l.trim().removePrefix("OK: ")
-                            if (result == null && (line.startsWith("Error:") || prefixes.any { line.startsWith(it) })) {
-                                result = line
-                            }
-                        }
-                    }
-                }
-                ble.sendCommand(command)
-                kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
-                    while (result == null) kotlinx.coroutines.delay(50)
-                }
-                collector.cancel()
-                result
-            }
+            val reply = awaitReply(command, timeoutMs)
+            val verdict = reply.line ?: return@withLock null
+            if (reply.refused) return@withLock CommandReply.firstLine(verdict)
+            reply.lines.map { CommandReply.stripOk(it.trim()) }.firstOrNull { l -> prefixes.any { l.startsWith(it) } }
+                ?: CommandReply.stripOk(verdict)
         }
+
+    /** The Maps notice for a scraped verdict: the success line, or the refusal in plain words. */
+    private fun mapVerdict(line: String?, toggle: Boolean = false): String = when {
+        line == null -> "No reply."
+        !CommandReply.isTextFailure(line) -> line
+        toggle && CommandReply.isAlreadyInState(line) -> CommandReply.failureReason(line)
+        else -> describeFailure(line).let { if (CommandReply.isRoleRefusal(line)) "$it (${line.trim()})" else it }
+    }
 
     private fun mapVerb(command: String, okPrefix: String, timeoutMs: Long = 3_000, reload: Boolean = true) {
         if (connectionState.value !is ConnectionState.Ready) return
         viewModelScope.launch {
-            _mapsNotice.value = sendAndScrape(command, listOf(okPrefix), timeoutMs) ?: "No reply."
+            _mapsNotice.value = mapVerdict(sendAndScrape(command, listOf(okPrefix), timeoutMs))
             if (reload) refreshMapWaypoints()
         }
     }
@@ -3395,7 +4078,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         if (connectionState.value !is ConnectionState.Ready) return
         viewModelScope.launch {
             // mapload pre-warms the device's PSRAM tile cache — give it a generous window.
-            _mapsNotice.value = sendAndScrape("mapload ${q(path)}", listOf("Loaded:"), 10_000) ?: "No reply."
+            _mapsNotice.value = mapVerdict(sendAndScrape("mapload ${q(path)}", listOf("Loaded:"), 10_000))
             loadMaps()
         }
     }
@@ -3403,7 +4086,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     fun deviceUnloadMap() {
         if (connectionState.value !is ConnectionState.Ready) return
         viewModelScope.launch {
-            _mapsNotice.value = sendAndScrape("mapunload", listOf("Map unloaded"), 4_000) ?: "No reply."
+            // `Error: No map is loaded` is the state asked for.
+            _mapsNotice.value = mapVerdict(sendAndScrape("mapunload", listOf("Map unloaded"), 4_000), toggle = true)
             loadMaps()
         }
     }
@@ -3412,7 +4096,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     fun organizeMaps() {
         if (connectionState.value !is ConnectionState.Ready) return
         viewModelScope.launch {
-            _mapsNotice.value = sendAndScrape("maporganize", listOf("Map organize:"), 5_000) ?: "No reply."
+            _mapsNotice.value = mapVerdict(sendAndScrape("maporganize", listOf("Map organize:"), 5_000))
             loadMaps()
         }
     }
@@ -3436,10 +4120,15 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                 _fileTransfer.first { it != null && it.name == name && it.finished }
             }
             if (done != null && done.error == null) {
-                sendAndScrape("maporganize", listOf("Map organize:"), 5_000)
+                // `Map organize: moved=1 skipped=0 failed=0` on success; a failure lead otherwise.
+                val verdict = sendAndScrape("maporganize", listOf("Map organize:"), 5_000)
                 loadMaps()
                 dismissTransfer()
-                _mapsNotice.value = "Uploaded $name and organized it into /maps/."
+                _mapsNotice.value = when {
+                    verdict == null -> "Uploaded $name, but the device didn't answer maporganize; it stays at /maps/$name."
+                    CommandReply.isTextFailure(verdict) -> "Uploaded $name, but organizing failed: ${describeFailure(verdict)}"
+                    else -> "Uploaded $name and organized it into /maps/ ($verdict)."
+                }
             }
         }
     }
@@ -3469,7 +4158,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     /** Toggle the GPS sensor itself (the OLED map's GPS menu equivalent). */
     fun setMapsGpsPower(on: Boolean) {
         if (connectionState.value !is ConnectionState.Ready) return
-        ble.sendCommand(if (on) "opengps" else "closegps")
+        sendChecked(if (on) "opengps" else "closegps", toggle = true)
         mapGpsMisses = 0
     }
 
@@ -3548,7 +4237,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteMapTrackFile(path: String) {
         if (connectionState.value !is ConnectionState.Ready) return
-        ble.sendCommand("filedelete ${q(path)} confirm")
+        sendChecked("filedelete ${q(path)} confirm", onFailure = { _mapsNotice.value = describeFailure(it) })
         viewModelScope.launch { kotlinx.coroutines.delay(600); loadMapTrackFiles() }
     }
 
@@ -3556,13 +4245,14 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         _mapTrack.value = null
         _mapLiveTracking.value = false
         liveTrackPoints.clear()
-        if (connectionState.value is ConnectionState.Ready) ble.sendCommand("gpstrack clear")
+        if (connectionState.value is ConnectionState.Ready) sendChecked("gpstrack clear")
     }
 
     /**
-     * Live tracking, replicated from the OLED flow: open GPS, arm the sensor logger at 1 Hz to
-     * /logging_captures/tracks/live.csv, and accumulate a local track from the GPS poll. (The
-     * device's in-RAM live buffer isn't reachable over the CLI, so the app builds its own.)
+     * Live tracking: `gpstrack live start` (the device's own flow, the same as the OLED's: it
+     * starts the GPS and the track logger, and refuses while another log or health logging runs),
+     * and accumulate a local track from the GPS poll. (The device's in-RAM live buffer isn't
+     * reachable over the CLI, so the app builds its own.)
      */
     fun startLiveTrack() {
         if (connectionState.value !is ConnectionState.Ready) return
@@ -3570,16 +4260,16 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         _mapTrack.value = null
         _mapLiveTracking.value = true
         mapGpsMisses = 0
-        ble.sendCommand("opengps")
-        ble.sendCommand("sensorlog format track")
-        ble.sendCommand("sensorlog sensors gps")
-        ble.sendCommand("sensorlog start /logging_captures/tracks/live.csv 1000")
-        _mapsNotice.value = "Live tracking on — device logs to /logging_captures/tracks/live.csv."
+        _mapsNotice.value = "Live tracking on — the device is logging the track."
+        sendChecked("gpstrack live start", toggle = true, onFailure = { line ->
+            _mapLiveTracking.value = false
+            _mapsNotice.value = "Live tracking didn't start: ${describeFailure(line)}"
+        })
     }
 
     fun stopLiveTrack() {
         _mapLiveTracking.value = false
-        if (connectionState.value is ConnectionState.Ready) ble.sendCommand("sensorlog stop")
+        sendChecked("gpstrack live stop", toggle = true)
         _mapsNotice.value = "Live tracking stopped."
     }
 
@@ -3611,7 +4301,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         viewModelScope.launch {
-            _mapsNotice.value = sendAndScrape(cmd, listOf("Stitched"), 10_000) ?: "No reply."
+            _mapsNotice.value = mapVerdict(sendAndScrape(cmd, listOf("Stitched"), 10_000))
             loadMapTrackFiles()
         }
     }
@@ -3637,14 +4327,22 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         if (connectionState.value is ConnectionState.Ready) ble.sendCaptured("llmmodels json", TAG_LLM_MODELS)
     }
 
-    // Fire-and-forget on the console (NOT captured): a captured command holds the single capture
-    // slot until its reply arrives, and a plain-text reply (older firmware) is never claimed → it
-    // would stall the whole queue for 5 s. State is read back via the status re-poll. Any JSON
-    // reply that gets claimed by an in-flight capture is tolerated by the robust collector.
-    fun loadLlmModel(name: String) {
+    // A checked command (its own request id): the verdict comes back with the framed reply, and
+    // the state is read back via the status re-poll.
+    fun loadLlmModel(model: com.hardwareone.console.ble.LlmModel) {
+        val name = model.name
+        val idToken = CommandReply.token(model.id) ?: run {
+            reportError("Model id ${model.id} can't be sent to the device (it contains a quote).")
+            return
+        }
         _llmLoadingModel.value = name
+        llmLoadingKeys = setOf(model.id, model.id.substringAfterLast('/'), model.name)
         _llmUnloading.value = false
-        ble.sendCommand("llmload $name")
+        // `{"ok":false,"error":…}` when the load is refused (unknown id, no memory): say so.
+        sendChecked("llmload $idToken", json = true, onFailure = { line ->
+            if (_llmLoadingModel.value == name) _llmLoadingModel.value = null
+            _llmStatus.value = _llmStatus.value?.copy(error = describeFailure(line))
+        })
         viewModelScope.launch { kotlinx.coroutines.delay(800); refreshLlmStatus() }
         // Safety: never let the "loading…" UI stick if a settled status never arrives.
         viewModelScope.launch {
@@ -3665,7 +4363,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             val l = c.llm ?: return@let ds
             ds.copy(connectivity = c.copy(llm = l.copy(state = "UNLOADED", model = "", psramKb = 0, tokPerSec = 0.0)))
         }
-        ble.sendCommand("llmunload")
+        // `{"ok":false,…"No model is loaded…"}` is the state asked for, not an error.
+        sendChecked("llmunload", toggle = true, json = true)
         viewModelScope.launch { kotlinx.coroutines.delay(400); refreshLlmStatus() }
         viewModelScope.launch { kotlinx.coroutines.delay(15_000); _llmUnloading.value = false }
     }
@@ -3673,7 +4372,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     fun stopLlmGeneration() {
         llmActive = false
         _llmGenerating.value = false
-        ble.sendCommand("llmstop")
+        sendChecked("llmstop", toggle = true, json = true)
     }
 
     fun clearLlmChat() {
@@ -3750,7 +4449,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         _llmStatus.value = s
         // Clear the optimistic load once the device confirms the requested model is ready (or errored).
         val loading = _llmLoadingModel.value
-        if (loading != null && (s.errored || (s.ready && s.model.equals(loading, ignoreCase = true)))) {
+        if (loading != null && (s.errored || (s.ready && llmLoadingKeys.any { s.model.equals(it, ignoreCase = true) }))) {
             _llmLoadingModel.value = null
         }
         if (_llmUnloading.value && !s.loaded) _llmUnloading.value = false
@@ -3758,7 +4457,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onLlmGenStart(text: String, timedOut: Boolean) {
         android.util.Log.d("HW1LLM", "genStart timedOut=$timedOut text='${text.take(60)}'")
-        if (timedOut) { failLlm("No response starting generation."); return }
+        if (timedOut) { failLlm(failureOr("No response starting generation.")); return }
         val o = runCatching { org.json.JSONObject(text) }.getOrNull()
             ?: run { failLlm("LLM streaming isn't supported by this firmware yet."); return }
         if (!o.optBoolean("ok", true) || (!o.has("session") && o.has("error"))) {
@@ -3774,7 +4473,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onLlmResult(text: String, timedOut: Boolean) {
         if (!llmActive) return
-        if (timedOut) { failLlm("LLM stream timed out."); return }
+        if (timedOut) { failLlm(failureOr("LLM stream timed out.")); return }
         val o = runCatching { org.json.JSONObject(text) }.getOrNull()
         if (o == null) { failLlm("LLM streaming isn't supported by this firmware yet."); return }
         if (!o.has("text") && !o.has("done")) {
@@ -3846,35 +4545,62 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         _llmMessages.value = msgs
     }
 
+    /** The reply format was checked on this link already (one `versions json` per connection). */
+    private var replyFormatChecked = false
+
+    /**
+     * Once per connection, after sign-in: does the device's console reply format
+     * (`versions json` → `console_reply_format`) match the one this app reads? A firmware from
+     * before the key, a refusal or silence says nothing; a mismatch raises one notice.
+     */
+    private fun checkReplyFormat() {
+        if (replyFormatChecked || connectionState.value !is ConnectionState.Ready) return
+        replyFormatChecked = true
+        ble.sendCaptured("versions json", TAG_VERSIONS)
+    }
+
+    private fun onVersionsCapture(text: String, timedOut: Boolean) {
+        if (timedOut || text.isBlank()) return
+        val theirs = com.hardwareone.console.ble.ConsoleReply.formatMismatch(text) ?: return
+        val msg = "HardwareOne uses console reply format $theirs; this app reads format " +
+            "${com.hardwareone.console.ble.ConsoleReply.FORMAT_VERSION}. Update the app or the firmware: " +
+            "replies may not be read correctly."
+        append(LogEntry(msg, LogEntry.Kind.ERROR))
+        showLocalNotice("Update the app or firmware", msg, DeviceNotification.Level.WARNING)
+    }
+
     private fun onStatusCapture(text: String, timedOut: Boolean) {
         _statusLoading.value = false
         if (timedOut || text.isBlank()) {
-            _statusError.value = "No response from device."
+            // e.g. `Error: The status document does not fit one reply.` or out of memory.
+            _statusError.value = failureOr("No response from device.")
             return
         }
         val parsed = com.hardwareone.console.ble.DeviceStatus.parse(text)
-        when {
-            parsed == null -> _statusError.value = "Couldn't parse device status."
-            parsed.error != null -> _statusError.value = "Device busy (${parsed.error}); retrying…"
-            else -> {
-                _deviceStatus.value = parsed
-                _statusError.value = null
-            }
+        if (parsed == null) {
+            _statusError.value = "Couldn't parse device status."
+        } else {
+            _deviceStatus.value = parsed
+            _statusError.value = null
         }
     }
 
-    /** Send whatever the user typed. Login lines have their password masked in the log. */
+    /**
+     * Send whatever the user typed. A line that carries a secret (a login, an ESP-NOW relay with
+     * the peer's password, `blesecret`, `wifiadd`, ... see [ConsoleSecrets]) is masked in the log
+     * and never kept in the recall history.
+     */
     fun send(rawInput: String) {
         val command = rawInput.trim()
         if (command.isEmpty()) return
         // Capture the username from a typed `login <user> <pass>` so the status chip can show it.
         val parts = command.split(Regex("\\s+"))
         if (parts.size >= 3 && parts[0].equals("login", ignoreCase = true)) pendingUser = parts[1]
-        // Recall history — never store a `login …` line (it carries the password).
-        if (!parts[0].equals("login", ignoreCase = true)) {
+        // Recall history — never store a line that carries a secret.
+        if (!com.hardwareone.console.ble.ConsoleSecrets.carriesSecret(command)) {
             _commandHistory.value = (listOf(command) + _commandHistory.value.filter { it != command }).take(20)
         }
-        append(LogEntry("> ${maskIfLogin(command)}", LogEntry.Kind.OUTGOING))
+        append(LogEntry("> ${com.hardwareone.console.ble.ConsoleSecrets.mask(command)}", LogEntry.Kind.OUTGOING))
         ble.sendCommand(command)
     }
 
@@ -3885,10 +4611,34 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             append(LogEntry("Username and password are required.", LogEntry.Kind.ERROR))
             return
         }
+        val waitMs = _loginLockedUntil.value - android.os.SystemClock.elapsedRealtime()
+        if (waitMs > 0) {
+            // The device counts every attempt during a lockout; trying again only extends it.
+            _loginNotice.value = "Sign-in is locked out. Try again in ${(waitMs + 999) / 1000} seconds."
+            _loginDialogVisible.value = true
+            return
+        }
+        // The device's tokenizer has no escapes (CommandArgs::parse): a value goes raw, or in
+        // quotes when it has a space, and one with a double quote and a space (or one starting with
+        // a quote) cannot be sent at all. Say so rather than send something it reads differently.
+        val userTok = CommandReply.token(user)
+        val passTok = CommandReply.token(password)
+        if (userTok == null || passTok == null) {
+            _loginNotice.value = "This ${if (userTok == null) "username" else "password"} can't be sent over " +
+                "Bluetooth: it contains a double quote (\") together with a space, or starts with one."
+            _loginDialogVisible.value = true
+            return
+        }
+        _loginNotice.value = null
         pendingUser = user
         append(LogEntry("> login $user ********", LogEntry.Kind.OUTGOING))
-        ble.sendCommand("login $user $password")
+        ble.sendCommand("login $userTok $passTok")
     }
+
+    /** True while the device's login lockout is still running. */
+    fun loginLockedOut(): Boolean = _loginLockedUntil.value > android.os.SystemClock.elapsedRealtime()
+
+    fun clearLoginNotice() { _loginNotice.value = null }
 
     fun clearLog() {
         _log.value = emptyList()
@@ -4012,15 +4762,6 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Internals ------------------------------------------------------------------
 
-    private fun maskIfLogin(command: String): String {
-        val parts = command.split(Regex("\\s+"))
-        return if (parts.size >= 3 && parts[0].equals("login", ignoreCase = true)) {
-            "login ${parts[1]} ********"
-        } else {
-            command
-        }
-    }
-
     private fun append(entry: LogEntry) {
         // Keep the log bounded so very long sessions don't grow unbounded.
         val next = (_log.value + entry)
@@ -4073,12 +4814,14 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     private companion object {
         const val MAX_LOG_LINES = 2000
-        const val UNKNOWN_CMD_PREFIX = "Unknown command: "
+        /** Kind of an app-side banner notice (see [showLocalNotice]); never sent to the device. */
+        const val LOCAL_NOTICE_KIND = "app.notice"
         const val NOTIFICATION_HISTORY_MAX = 50
         const val BANNER_QUEUE_MAX = 5
         const val BANNER_MIN_MS = 1500
         const val BANNER_MAX_MS = 8000
         const val TAG_STATUS = "status"
+        const val TAG_VERSIONS = "versions"
         const val TAG_DEVICES = "devices"
         const val TAG_SENSORS = "sensors"
         const val TAG_SENSOR_READ = "sread:"
@@ -4088,8 +4831,9 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         const val TAG_FEATURES = "features"
         const val TAG_HEALTH_STATUS = "healthstatus"
         const val TAG_HEALTH_READ = "healthread"
-        /** Where `healthlogging` writes by default (CAPTURE_DIR_SENSORS "/health.csv"). */
-        const val DEFAULT_HEALTH_LOG = "/captures/sensors/health.csv"
+        val HEALTH_LOG_ROOT = com.hardwareone.console.ble.HealthLogFiles.ROOT
+        const val TAG_HEALTH_FIND = "healthfind:"
+
         const val HEALTH_READ_WINDOW = 2048
         /** Last N bytes of the log to pull — a few thousand samples, seconds over BLE. */
         const val HEALTH_TAIL_BYTES = 32768L
@@ -4108,7 +4852,6 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         const val TAG_FILE_WRITE = "filewrite"
         const val TAG_OTA_PREFIX = "ota:"
         const val TAG_OTA_STATUS = "ota:status"
-        const val TAG_OTA_CREDENTIAL = "ota:credential"
         const val TAG_OTA_STAGED = "ota:staged"
         const val TAG_OTA_ARMED = "ota:armed"
         const val TAG_OTA_MONITOR = "ota:monitor"
@@ -4156,6 +4899,18 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         const val TAG_EN_REMOTE_ACK = "enremoteack"
         const val TAG_EN_FILES_ACK = "enfilesack"
         const val TAG_EN_FETCH_ACK = "enfetchack"
+        const val TAG_EN_META_ACK = "enmetaack"
+        const val TAG_EN_SEND = "ensend"
+        /** How long a checked command may wait in the request queue before its caller gives up. */
+        private const val VERDICT_QUEUE_SLACK_MS = 30_000L
+        // Firmware timers for a remote request (System_ESPNow_RemoteCmdCore.h): 10 s for its ACK
+        // (a queued one ~15 s), then 30 s for the result, extended by each streamed line. The
+        // app's own deadline sits above them: it only catches a request the gateway dropped
+        // (it tracks 16 open requests and drops the oldest without a row).
+        const val ESPNOW_REMOTE_BACKSTOP_MS = 50_000L
+        // Fetch: no progress events, so the deadline grows with the file size.
+        const val ESPNOW_FETCH_BASE_MS = 60_000L
+        const val ESPNOW_FETCH_BYTES_PER_SEC = 8_192L
         const val TAG_MAP_INFO = "mapinfo"
         const val TAG_MAP_LIST = "maplistj"
         const val TAG_MAP_GPS = "mapgps"
@@ -4172,6 +4927,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         const val TAG_MIC_LIST = "miclist"
         const val TAG_MEDIA_READ = "mediaread"
         const val MEDIA_READ_WINDOW = 2048 // same 2 KB window the map/file loops use (fits the ~4 KB reply cap)
+        private const val MEDIA_RAW_RETRIES = 3
         const val MEDIA_READ_NONE = 0
         const val MEDIA_READ_IMAGE = 1
         const val MEDIA_READ_AUDIO = 2

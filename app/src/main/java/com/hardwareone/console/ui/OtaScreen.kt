@@ -63,7 +63,6 @@ fun OtaScreen(
     val info by vm.deviceInfo.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var recoveryPassword by remember { mutableStateOf("") }
     var confirmInstall by remember { mutableStateOf(false) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -87,7 +86,6 @@ fun OtaScreen(
     val secured = info?.secure == true
     val busy = state.step in setOf(
         OtaStep.CHECKING_PACKAGE,
-        OtaStep.SETTING_RECOVERY_PASSWORD,
         OtaStep.VERIFYING_STAGED,
         OtaStep.ARMING_RECOVERY,
     )
@@ -148,27 +146,11 @@ fun OtaScreen(
 
                     if (!device.recoveryCredentialConfigured) {
                         SectionCard("Recovery fallback password") {
+                            // `otapin` is refused over Bluetooth by design (serial console only).
                             Text(
-                                "Used only if recovery mode must expose its local WPA2/HTTP fallback. The app sends it once over encrypted Bluetooth and does not save it.",
+                                "Not set. It is used only if recovery mode must expose its local WPA2/HTTP fallback, and it is set on the USB serial console with otapin (12–63 printable characters), not from the app.",
                                 color = hw.muted,
                                 style = MaterialTheme.typography.bodySmall,
-                            )
-                            OutlinedTextField(
-                                value = recoveryPassword,
-                                onValueChange = { if (it.length <= 63) recoveryPassword = it },
-                                label = { Text("12–63 printable characters") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            PrimaryButton(
-                                onClick = {
-                                    val password = recoveryPassword
-                                    recoveryPassword = ""
-                                    vm.setOtaRecoveryPassword(password)
-                                },
-                                enabled = recoveryPassword.length in 12..63 && authenticated && secured,
-                                text = "SET ON DEVICE",
                             )
                         }
                     }
@@ -182,7 +164,12 @@ fun OtaScreen(
                         InfoRow("Target", "${bundle.board} / ${bundle.layout}")
                         InfoRow("Image", otaBytes(bundle.imageSize.toLong()))
                         InfoRow("SHA-256", bundle.imageSha256.take(16) + "…")
-                        InfoRow("Local key", bundle.publicKeyFingerprint.take(16) + "…")
+                        InfoRow("Signing key", bundle.keyId)
+                        InfoRow(
+                            "Reads data schema",
+                            if (bundle.minDataSchema == bundle.maxDataSchema) "${bundle.minDataSchema}"
+                            else "${bundle.minDataSchema}–${bundle.maxDataSchema}",
+                        )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PrimaryButton(
@@ -283,7 +270,6 @@ private fun otaStepLabel(step: OtaStep): String = when (step) {
     OtaStep.IDLE -> "Idle"
     OtaStep.CHECKING_PACKAGE -> "Checking package"
     OtaStep.READY -> "Ready"
-    OtaStep.SETTING_RECOVERY_PASSWORD -> "Setting recovery password"
     OtaStep.UPLOADING_FIRMWARE -> "Uploading firmware"
     OtaStep.UPLOADING_MANIFEST -> "Uploading manifest"
     OtaStep.VERIFYING_STAGED -> "Verifying staged package"

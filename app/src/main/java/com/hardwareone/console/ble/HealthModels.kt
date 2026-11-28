@@ -3,7 +3,7 @@ package com.hardwareone.console.ble
 import org.json.JSONObject
 
 /**
- * `healthstatus json` — the R1 ring's live telemetry plus the logging/history state around it.
+ * `ring health json` — the R1 ring's live telemetry plus the logging/history state around it.
  *
  * The vitals here are only meaningful while the ring is actually connected to the device, which
  * it cannot be while the phone holds the BLE link. The rest — is logging on, how often it samples,
@@ -71,7 +71,7 @@ data class HealthSample(
 )
 
 /**
- * The device's sensor log (`/captures/sensors/health.csv` by default), parsed into ring samples.
+ * A health log from the device's sensor logger (found by [HealthLogFiles]), parsed into ring samples.
  *
  * **Columns are resolved from the header, never assumed.** The log's shape depends on the device's
  * sensor-log mask, so `r1_hr` sits at a different index depending on whether thermal/ToF/GPS are
@@ -143,4 +143,58 @@ data class HealthLog(val samples: List<HealthSample>) {
             return HealthLog(out)
         }
     }
+}
+
+/**
+ * Where the device's health logs live. The logger writes one file per day, or per boot while the
+ * clock is unset (System_SensorLogging.cpp):
+ *
+ *     /logging_captures/sensors/2026-07-27/health-2026-07-27.csv
+ *     /logging_captures/sensors/boot-000123/health-boot123-45678.csv
+ *
+ * so the newest one is found by listing (`files json`), never assumed. While a usable SD card is
+ * in, the device writes the same flash-named path under `/sd` instead ([SD_ROOT];
+ * System_VFS.cpp, the log tier: "the card first"), so both trees are listed and the newest file
+ * across them wins. Sessions that include the ring are sealed at rest by default: such a file
+ * starts `#HW1ENC` and can't be parsed here.
+ */
+object HealthLogFiles {
+    const val ROOT = "/logging_captures/sensors"
+    /** The same tree on the SD card, where logs go while a card takes writes. */
+    const val SD_ROOT = "/sd/logging_captures/sensors"
+    /** Both trees, flash first. */
+    val ROOTS = listOf(ROOT, SD_ROOT)
+
+    /** The newest `health-*.csv` among [entries] (names carry the date or boot stamp), or null. */
+    fun newest(entries: List<FileEntry>): String? =
+        entries.filter { !it.isDir && it.name.startsWith("health") && it.name.endsWith(".csv") }
+            .map { it.name }
+            .maxWithOrNull(compareBy<String> { stampKey(it) }.thenBy { it })
+
+    /**
+     * Day folders (`2026-07-27`) newest first, then boot folders (`boot-000123`) highest boot
+     * first, as full paths. A boot folder exists only while the clock was unset, and the device
+     * moves it onto the day folder once time is learned, so a dated folder is the better guess.
+     */
+    fun dirsNewestFirst(entries: List<FileEntry>, root: String = ROOT): List<String> {
+        val dirs = entries.filter { it.isDir }.map { it.name }
+        val days = dirs.filter { Regex("""\d{4}-\d{2}-\d{2}""").matches(it) }.sortedDescending()
+        val boots = dirs.filter { it.startsWith("boot-") }
+            .sortedByDescending { it.removePrefix("boot-").toLongOrNull() ?: -1L }
+        return (days + boots).map { "$root/$it" }
+    }
+
+    /**
+     * The newest of several health logs found in different trees (full paths), by the stamp
+     * their file names carry — the same order [newest] uses within one folder.
+     */
+    fun newestPath(paths: List<String>): String? =
+        paths.maxWithOrNull(compareBy<String> { stampKey(it.substringAfterLast('/')) }.thenBy { it.substringAfterLast('/') })
+
+    /** True when a log's first bytes are the capture-encryption header. */
+    fun isSealed(firstChunk: String): Boolean = firstChunk.trimStart().startsWith("#HW1ENC")
+
+    // Orders `health-boot123-45678.csv` by its numbers, not as text ("boot9" > "boot10").
+    private fun stampKey(name: String): String =
+        Regex("""\d+""").findAll(name).joinToString("-") { it.value.padStart(12, '0') }
 }

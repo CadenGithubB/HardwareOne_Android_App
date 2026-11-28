@@ -69,12 +69,12 @@ private val CardShape = RoundedCornerShape(14.dp)
 @Composable
 fun LlmChatScreen(
     status: LlmStatus?,
-    models: List<String>,
+    models: List<com.hardwareone.console.ble.LlmModel>,
     loadingModel: String?,
     unloading: Boolean,
     messages: List<ChatMessage>,
     generating: Boolean,
-    onLoadModel: (String) -> Unit,
+    onLoadModel: (com.hardwareone.console.ble.LlmModel) -> Unit,
     onUnload: () -> Unit,
     onSend: (String) -> Unit,
     onDo: (String) -> Unit,
@@ -199,10 +199,10 @@ fun LlmChatScreen(
 @Composable
 private fun ModelBar(
     status: LlmStatus?,
-    models: List<String>,
+    models: List<com.hardwareone.console.ble.LlmModel>,
     loadingModel: String?,
     unloading: Boolean,
-    onLoadModel: (String) -> Unit,
+    onLoadModel: (com.hardwareone.console.ble.LlmModel) -> Unit,
     onUnload: () -> Unit,
 ) {
     val hw = LocalHwColors.current
@@ -253,7 +253,13 @@ private fun ModelBar(
                     DropdownMenuItem(text = { Text("No models found") }, enabled = false, onClick = {})
                 } else {
                     models.forEach { m ->
-                        DropdownMenuItem(text = { Text(m) }, onClick = { menuOpen = false; onLoadModel(m) })
+                        // An unavailable model (e.g. on an SD card that isn't mounted, or a remote
+                        // host that is down) is listed but can't be loaded right now.
+                        DropdownMenuItem(
+                            text = { Text(if (m.available) m.name else "${m.name} (unavailable)") },
+                            enabled = m.available,
+                            onClick = { menuOpen = false; onLoadModel(m) },
+                        )
                     }
                 }
                 if (status?.loaded == true) {

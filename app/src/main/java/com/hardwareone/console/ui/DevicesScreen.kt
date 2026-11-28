@@ -22,7 +22,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,8 +36,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.hardwareone.console.ble.BatteryInfo
 import com.hardwareone.console.ble.ConnectionState
+import com.hardwareone.console.ble.ConsoleTransport
 import com.hardwareone.console.ble.DeviceInfo
 import com.hardwareone.console.ble.DiscoveredDevice
+import com.hardwareone.console.pipe.PhonePipe
+import com.hardwareone.console.pipe.PipeSecret
 import com.hardwareone.console.ui.theme.LocalHwColors
 
 private val CardShape = RoundedCornerShape(14.dp)
@@ -41,6 +48,10 @@ private val CardShape = RoundedCornerShape(14.dp)
 /**
  * Device pairing & selection — split out of the console. Scan, pick a device, connect/disconnect,
  * and see the live connection state. Flips to the Console via the header [PageToggle].
+ *
+ * Two ways in: SCAN finds a device offering the direct console (its server role, `openconsole`),
+ * and "HardwareOne (via phone link)" attaches to the console stream of the running phone link,
+ * the path a device in normal use offers. One is active at a time.
  */
 @Composable
 fun DevicesScreen(
@@ -56,6 +67,9 @@ fun DevicesScreen(
     val authenticated by vm.authenticated.collectAsState()
     val currentUser by vm.currentUser.collectAsState()
     val deviceInfo by vm.deviceInfo.collectAsState()
+    val transport by vm.consoleTransport.collectAsState()
+    val pipe by PhonePipe.state.collectAsState()
+    val viaLink = transport == ConsoleTransport.PHONE_LINK
 
     val ready = state is ConnectionState.Ready
     val scanning = state is ConnectionState.Scanning
@@ -107,17 +121,36 @@ fun DevicesScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    PrimaryConnectionButton(state, onScanClicked, vm::stopScan, vm::disconnect)
-                    if (!ready && !scanning && !connecting) {
-                        SecondaryButton(vm::reconnect, "RECONNECT")
+                    if (viaLink) {
+                        // The link reconnects by itself; the only action is to let its console go.
+                        SecondaryButton(vm::disconnect, "DETACH CONSOLE")
+                        if (connecting) Spinner()
+                    } else {
+                        PrimaryConnectionButton(state, onScanClicked, vm::stopScan, vm::disconnect)
+                        if (!ready && !scanning && !connecting) {
+                            SecondaryButton(vm::reconnect, "RECONNECT")
+                        }
                     }
                 }
 
+                PhoneLinkEntry(pipe, viaLink, ready, vm::attachPhoneLink)
+
+                // Remember that a scan ran, so an empty result can say how to make the device show up.
+                var scannedOnce by remember { mutableStateOf(false) }
+                LaunchedEffect(scanning) { if (scanning) scannedOnce = true }
                 when {
+                    viaLink -> Unit
                     !ready && devices.isNotEmpty() -> DeviceList(devices, vm::connect)
                     scanning -> Text("Scanning…", color = hw.muted, style = MaterialTheme.typography.bodyMedium)
                     !ready && !connecting -> Text(
-                        text = "Tap SCAN to find HardwareOne devices nearby.",
+                        text = if (scannedOnce) {
+                            "No HardwareOne found. The device only accepts a direct connection while its app " +
+                                "console server runs: start it on the device with openconsole (bleautostart on " +
+                                "keeps it on at boot). openble alone does not start it. In normal use the " +
+                                "device offers its console over the phone link instead."
+                        } else {
+                            "Tap SCAN to find HardwareOne devices nearby."
+                        },
                         color = hw.muted,
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -126,6 +159,67 @@ fun DevicesScreen(
         }
     }
 }
+
+/**
+ * The phone link's console, while the link is up: a one-tap attach when the device offers it, or
+ * why it does not, in the device's own terms. Nothing here names an address, code or passphrase.
+ */
+@Composable
+private fun PhoneLinkEntry(pipe: PhonePipe.UiState, viaLink: Boolean, ready: Boolean, onAttach: () -> Unit) {
+    val hw = LocalHwColors.current
+    val up = pipe.running && pipe.stats.stage == "ready"
+    if (!up) {
+        if (viaLink) {
+            Text(
+                "Waiting for the phone link to HardwareOne; the console opens when it is back.",
+                color = hw.muted,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        return
+    }
+    if (viaLink) {
+        if (!pipe.stats.consoleOffered) {
+            Text(consoleNotOfferedText(pipe), color = hw.muted, style = MaterialTheme.typography.bodyMedium)
+        }
+        return
+    }
+    if (ready) return // connected directly
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .background(hw.cardBg)
+            .border(1.dp, hw.cardBorder, CardShape)
+            .then(if (pipe.stats.consoleOffered) Modifier.clickable { onAttach() } else Modifier)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text("Phone link", color = hw.muted, style = MaterialTheme.typography.labelMedium)
+        Text(
+            "HardwareOne (via phone link)",
+            color = hw.onGradient,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (pipe.stats.consoleOffered) {
+            Text("Tap to open the console over the phone link", color = hw.accent, style = MaterialTheme.typography.bodyMedium)
+        } else {
+            Text(consoleNotOfferedText(pipe), color = hw.muted, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+/** Why a running link carries no console (BLE_PhonePipeConsole.cpp `pipeConsoleLocalFlags`). */
+internal fun consoleNotOfferedText(pipe: PhonePipe.UiState): String =
+    if (pipe.configured?.secretKind == PipeSecret.Kind.PASSPHRASE) {
+        "The phone link uses a passphrase, which carries the relay only. For the app console, make a " +
+            "pairing code with “phone pair new” on HardwareOne and enter it on the BLE relay pipe page " +
+            "(Settings ▸ BLE relay pipe)."
+    } else {
+        "HardwareOne does not offer its console on the phone link: turn it on with “bleconsole on”. " +
+            "It is offered only with a pairing code made by “phone pair new”."
+    }
 
 @Composable
 private fun ConnectionCard(
@@ -149,7 +243,7 @@ private fun ConnectionCard(
     ) {
         Text("Connection", color = hw.muted, style = MaterialTheme.typography.labelMedium)
         Text(
-            text = statusLabel(state, authenticated, user),
+            text = statusLabel(state, authenticated, user, deviceInfo?.viaLink == true),
             color = statusColor(state, hw),
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
@@ -186,7 +280,8 @@ private fun ConnectionCard(
         }
         if (deviceInfo != null) {
             InfoRow("Name", deviceInfo.name)
-            InfoRow("Address", deviceInfo.address)
+            InfoRow("Link", if (deviceInfo.viaLink) "phone link (console stream)" else "direct")
+            if (deviceInfo.address.isNotEmpty()) InfoRow("Address", deviceInfo.address)
             if (deviceInfo.mtu > 0) InfoRow("MTU", deviceInfo.mtu.toString())
             InfoRow("Secure", if (deviceInfo.secure) "yes" else "no")
             deviceInfo.firmware?.let { InfoRow("Firmware", it) }

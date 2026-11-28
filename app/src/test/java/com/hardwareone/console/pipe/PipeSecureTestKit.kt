@@ -52,14 +52,14 @@ import kotlin.concurrent.withLock
  *    can be injected, and `suspendFor()` moves the engine clock without real time passing.
  *  - [HeldScheduler]: a real watchdog that holds back timers of chosen delays until the test fires them.
  *
- * Fixture values come from hardwareone-idf `tools/ble_secure/fixtures/phone_secure_channel_v1_vectors.json`
+ * Fixture values come from hardwareone-idf `tools/ble_secure/fixtures/phone_secure_channel_v1_pipe_v2_vectors.json`
  * ([PipeFixture]). Destinations are documentation-only (RFC 5737, RFC 3849, example.com).
  */
 
-/** The firmware's golden MTU-247 transcript, `/pipe/phone_secure_channel_v1_vectors.json`. */
+/** The firmware's golden MTU-247 transcript, `/pipe/phone_secure_channel_v1_pipe_v2_vectors.json`. */
 object PipeFixture {
     private val json: JSONObject by lazy {
-        PipeFixture::class.java.getResourceAsStream("/pipe/phone_secure_channel_v1_vectors.json")!!
+        PipeFixture::class.java.getResourceAsStream("/pipe/phone_secure_channel_v1_pipe_v2_vectors.json")!!
             .use { JSONObject(String(it.readBytes(), Charsets.UTF_8)) }
     }
 
@@ -163,6 +163,9 @@ class FakeP4(
 
         /** `error()`: the firmware wipes its keys and stops the session. */
         data object Error : Rx()
+
+        /** `Result::Version`: a HELLO of another channel version, or shorter than 50 (REJECT 05 04 01). */
+        data object Version : Rx()
     }
 
     private val rng = SecureRandom()
@@ -193,7 +196,12 @@ class FakeP4(
     fun receive(value: ByteArray): Rx {
         if (value.isEmpty()) return error()
         val type = value[0].toInt() and 0xff
-        if (type == 0x01 && phase == Phase.AWAIT_HELLO && value.size == 49) return hello(value)
+        // The version first: a mismatch is never a key or pairing failure (BLE_PhoneSecureChannel.h).
+        if (type == 0x01 && phase == Phase.AWAIT_HELLO && (value.size < 50 || value[1].toInt() != 1)) {
+            error()
+            return Rx.Version
+        }
+        if (type == 0x01 && phase == Phase.AWAIT_HELLO) return hello(value)
         if (type == 0x03 && phase == Phase.AWAIT_CONFIRM && value.size == 19) return confirm(value)
         if (type != 0x10 || phase != Phase.READY || value.size < 25) return error()
         val counter = ByteBuffer.wrap(value, 1, 8).long
@@ -218,13 +226,13 @@ class FakeP4(
         val secret = privateKey?.copyOf() ?: ByteArray(32).also(rng::nextBytes)
         val pub = P4Crypto.publicKey(secret)
         val nonce = handshakeNonce?.copyOf() ?: ByteArray(16).also(rng::nextBytes)
-        val shared = P4Crypto.sharedSecret(secret, value.copyOfRange(1, 33)) ?: return error()
+        val shared = P4Crypto.sharedSecret(secret, value.copyOfRange(2, 34)) ?: return error()
         // ikm = shared ‖ PSK, salt = phoneNonce ‖ deviceNonce, info = "HW1-PIPE-v1", 64 bytes.
-        val keys = P4Crypto.hkdf(shared + psk, value.copyOfRange(33, 49) + nonce, ascii(P4Crypto.LABEL), 64)
+        val keys = P4Crypto.hkdf(shared + psk, value.copyOfRange(34, 50) + nonce, ascii(P4Crypto.LABEL), 64)
         keys.copyInto(rxKey, 0, 0, 32)
         keys.copyInto(txKey, 0, 32, 64)
         phase = Phase.AWAIT_CONFIRM
-        return Rx.Reply(byteArrayOf(0x02) + pub + nonce)
+        return Rx.Reply(byteArrayOf(0x02, 0x01) + pub + nonce)
     }
 
     private fun confirm(value: ByteArray): Rx {
@@ -593,6 +601,9 @@ class SecureRig(
         Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "pipe-engine").apply { isDaemon = true } },
     watchdog: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "pipe-watchdog").apply { isDaemon = true } },
+    /** The console endpoint the engine serves (null: CONSOLE_WANTED stays 0). */
+    val console: PipeConsole? = null,
+    relayOn: Boolean = true,
 ) : AutoCloseable {
     /** One admitted session: its token, link and P4, and the phone frames decoded so far. */
     inner class Conn(val token: Long, val mtu: Int, val link: FakeLink, val p4: FakeP4) {
@@ -649,6 +660,8 @@ class SecureRig(
         privateKey = { phoneKey?.copyOf() },
         executor = executor,
         watchdog = watchdog,
+        console = console,
+        relayOn = relayOn,
     )
 
     /** The latest session. */
@@ -679,17 +692,17 @@ class SecureRig(
     }
 
     /** Begin, subscribe, handshake, the P4's inner HELLO offering [offer], HELLO_ACK completed. */
-    fun ready(mtu: Int = this.mtu, offer: Int? = null, link: FakeLink = FakeLink(clock)): Conn {
+    fun ready(mtu: Int = this.mtu, offer: Int? = null, link: FakeLink = FakeLink(clock), p4Flags: Int = 0): Conn {
         assertTrue("begin at MTU $mtu", begin(mtu, link))
         subscribe()
         awaitStage("secure")
-        innerHello(offer ?: p4.inner.value)
+        innerHello(offer ?: p4.inner.value, p4Flags)
         awaitStage("ready")
         return conn
     }
 
-    /** The P4's inner HELLO (`Session::start`): its nonce, two streams, max_value [offer]. */
-    fun innerHello(offer: Int = p4.inner.value) = send(Op.HELLO, 0, helloBody(offer, p4InnerNonce))
+    /** The P4's inner HELLO (`Session::start`): its nonce, three streams, its [flags], max_value [offer]. */
+    fun innerHello(offer: Int = p4.inner.value, flags: Int = 0) = send(Op.HELLO, 0, helloBody(offer, p4InnerNonce, reserved = flags))
 
     fun awaitStage(stage: String, timeoutMs: Long = 5_000) =
         Poll.until("stage $stage (now ${engine.currentStats.stage})", timeoutMs) { sync(); engine.currentStats.stage == stage }
@@ -737,11 +750,15 @@ class SecureRig(
                     val f = WireFrame(rx.plaintext)
                     c.frames += PhoneFrame(s, rx.counter, f)
                     // The P4 frames everything after HELLO_ACK at the phone's chosen max_value.
-                    if (f.op == Op.HELLO_ACK && f.size == 32) c.p4.inner.value = u16(f.bytes, 30)
+                    if (f.op == Op.HELLO_ACK && f.size == 12 + 24) c.p4.inner.value = u16(f.bytes, 30)
                 }
                 FakeP4.Rx.Error -> {
                     c.p4Errors += s.index
                     if (autoHandshake && c.p4.failedInHandshake) write(hex("0502"), c)
+                }
+                FakeP4.Rx.Version -> {
+                    c.p4Errors += s.index
+                    if (autoHandshake) write(hex("050401"), c)
                 }
             }
         }

@@ -11,8 +11,10 @@ import org.json.JSONObject
  * `controls json`         → `{ "v":1, "modules":[ "imu","tof", ... ] }` (discovery)
  * `controls json <module>`→ `{ "v":1, "module":"imu", "name":"...", "entries":[ ... ] }`
  *
- * A control is set with **`<key> <value>`** (command matching is case-insensitive), bool via
- * `<key> on|off`; validated against min/max by the firmware.
+ * A control is set with **`<cmd> <value>`**, bool via `<cmd> on|off`, where `cmd` is the row's
+ * own set command. `key` is only the setting's JSON name: it is often not a command at all, or
+ * a different one (System_Settings.cpp, buildModuleControlsJson), so it is never sent. A row
+ * without `cmd` is not settable and renders read-only. Values are validated by the firmware.
  */
 data class ControlsModule(
     val module: String,
@@ -59,8 +61,10 @@ data class ControlsModule(
             }
             val options = parseOptions(e.optString("options", ""))
             val v = e.opt("value")
+            val cmd = e.optString("cmd").trim().ifEmpty { null }
             return ControlEntry(
                 key = e.optString("key"),
+                cmd = cmd,
                 label = e.optString("label").ifEmpty { e.optString("key") },
                 type = type,
                 min = if (e.has("min")) e.optDouble("min") else null,
@@ -70,7 +74,7 @@ data class ControlsModule(
                 boolValue = v as? Boolean,
                 displayValue = displayOf(v),
                 group = e.optString("group").ifEmpty { null },
-                readOnly = e.optBoolean("readOnly", false),
+                readOnly = e.optBoolean("readOnly", false) || cmd == null,
             )
         }
 
@@ -113,7 +117,8 @@ data class ControlsModule(
         private fun displayOf(v: Any?): String = when (v) {
             null, JSONObject.NULL -> "—"
             is Boolean -> if (v) "on" else "off"
-            is Double -> "%.6f".format(v).trimEnd('0').trimEnd('.')
+            // Locale.US: a decimal comma would not read back as the same number.
+            is Double -> String.format(java.util.Locale.US, "%.6f", v).trimEnd('0').trimEnd('.')
             else -> v.toString()
         }
     }
@@ -126,7 +131,10 @@ data class ControlsModule(
 data class ControlOption(val value: String, val label: String)
 
 data class ControlEntry(
+    /** The setting's JSON name: identifies the row, never a command. */
     val key: String,
+    /** The command that sets this row (`<cmd> <value>`), or null when it is not settable. */
+    val cmd: String?,
     val label: String,
     val type: Type,
     val min: Double?,

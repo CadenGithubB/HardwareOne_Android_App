@@ -42,9 +42,10 @@ class PipeEngineSecureTest {
         p4Nonce: ByteArray? = null,
         p4InnerNonce: ByteArray = P4_NONCE,
         impostor: Boolean = false,
+        console: PipeConsole? = null,
     ) = SecureRig(
         mtu = mtu, p4Psk = p4Psk, random = random, phoneKey = phoneKey, p4Key = p4Key, p4Nonce = p4Nonce,
-        p4InnerNonce = p4InnerNonce, p4Impostor = impostor,
+        p4InnerNonce = p4InnerNonce, p4Impostor = impostor, console = console,
     ).also { rigs += it }
 
     /**
@@ -86,6 +87,7 @@ class PipeEngineSecureTest {
     fun theGoldenHandshakeAndFirstDataMatchTheFirmwareFixtureAtMtu247() {
         val random = FakeRandom(PipeFixture.bytes("phone_nonce_hex"), hex("1112131415161718"))
         val r = rig(
+            console = PipeConsole().apply { setWanted(true) },
             mtu = PipeFixture.long("att_mtu").toInt(),
             random = random,
             phoneKey = PipeFixture.bytes("phone_private_key_hex"),
@@ -114,7 +116,8 @@ class PipeEngineSecureTest {
         r.awaitStage("secure")
 
         // The P4's first DATA: counter 1, inner HELLO seq 0 offering P = 247 − 3 − 25 = 219.
-        val innerHello = r.p4.inner.frames(Op.HELLO, 0, helloBody(219, hex("0102030405060708"))).single()
+        // max_streams 3, CONSOLE_OFFERED; the phone (console wanted) answers RELAY_ON | CONSOLE_WANTED.
+        val innerHello = r.p4.inner.frames(Op.HELLO, 0, helloBody(219, hex("0102030405060708"), reserved = 1)).single()
         assertEquals(PipeFixture.string("p4_to_phone_plaintext_hello_hex"), toHex(innerHello))
         val p4Data = r.p4.seal(innerHello)
         assertEquals(PipeFixture.string("p4_to_phone_data_hex"), toHex(p4Data))
@@ -148,7 +151,7 @@ class PipeEngineSecureTest {
         Poll.until("HELLO") { r.link.sent.isNotEmpty() }
         Thread.sleep(150)
         val hello = r.link.sent.single()
-        assertEquals(toHex(byteArrayOf(0x01) + P4Crypto.publicKey(key) + nonce), toHex(hello.value))
+        assertEquals(toHex(byteArrayOf(0x01, 0x01) + P4Crypto.publicKey(key) + nonce), toHex(hello.value))
         assertEquals(PipeSubmit.OK, hello.result)
     }
 
@@ -500,6 +503,43 @@ class PipeEngineSecureTest {
         assertEquals("HELLO and CONFIRM only", 2, r.link.sent.size)
     }
 
+    /**
+     * The outer channel's version: the P4's REJECT 05 04 01, or a HELLO_ACK naming version 2. A
+     * VERSION end with UNSUPPORTED_VERSION, never AUTH (so the service charges no cooldown), and
+     * the summary names the version mismatch, not a wrong secret.
+     */
+    @Test
+    fun aChannelVersionRefusalEndsVersionNeverAuth() {
+        for (refusal in listOf("050401", "0202" + toHex(vector("hello_ack_hex")).substring(4))) {
+            val r = rig()
+            r.autoHandshake = false
+            assertTrue(r.begin())
+            r.subscribe()
+            Poll.until("HELLO") { r.link.sent.isNotEmpty() && r.link.sent[0].completedNanos != 0L }
+            r.write(hex(refusal))
+            assertEndedOnce(r, PipeEnd(r.token, PipeEndKind.VERSION, PipeError.UNSUPPORTED_VERSION, unsettled = false, authenticated = false, ready = false))
+            assertEquals("only HELLO ($refusal)", 1, r.link.sent.size)
+            val stats = r.engine.currentStats
+            assertEquals(PipeEndKind.VERSION, stats.lastEnd)
+            // The REJECT names the P4's version; a HELLO_ACK refusal leaves it unknown here.
+            assertEquals(if (refusal == "050401") 1 else null, stats.deviceChannelVersion)
+            val ui = PhonePipe.UiState(running = true, stats = stats)
+            assertEquals(
+                "The app and HardwareOne speak different phone link channel versions: update the app or the firmware",
+                PhonePipe.summary(ui),
+            )
+        }
+    }
+
+    /** The firmware mirror refuses a HELLO without the version byte (an older app) by version, never as a failed pairing. */
+    @Test
+    fun theFirmwareMirrorRefusesAHelloOfAnotherVersionByVersion() {
+        val p4 = FakeP4(247, vector("psk_hex"))
+        val hello = vector("hello_hex")
+        assertEquals(FakeP4.Rx.Version, p4.receive(hello.copyOf(1) + hello.copyOfRange(2, 50)))
+        assertFalse(FakeP4(247, vector("psk_hex")).receive(hello) is FakeP4.Rx.Version)
+    }
+
     /** One bad P4 → phone DATA after READY; [setup] runs first and must leave the link quiet. */
     private class BadData(val name: String, val setup: (SecureRig) -> Unit = {}, val value: (SecureRig) -> ByteArray)
 
@@ -757,18 +797,19 @@ class PipeEngineSecureTest {
 
     /** FW-3: an authority change once READY sends one encrypted stream-0 RESET(14), then disconnects. */
     @Test
-    fun cancelOnceReadySendsAnEncryptedReset14() {
+    fun cancelOnceReadySendsAnEncryptedReset18() {
         val r = rig()
         r.ready()
         val socket = r.openStream(1, 443)
         r.awaitQuiet()
         val mark = r.link.sent.size
         r.engine.cancel()
-        assertEndedOnce(r, PipeEnd(r.token, PipeEndKind.CANCELLED, PipeError.CANCELLED, unsettled = false, authenticated = true, ready = true))
+        assertEndedOnce(r, PipeEnd(r.token, PipeEndKind.CANCELLED, PipeError.PAUSED, unsettled = false, authenticated = true, ready = true))
         assertEquals(mark + 1, r.link.sent.size)
         val reset = r.sync().single { it.sent.index == mark }
-        assertEquals(toHex(rawFrame(Op.RESET, 0, 2, F_BOTH, le16(14))), toHex(reset.bytes))
-        assertEquals(3L, reset.counter)
+        // After HELLO_ACK, OPEN_OK and the first CREDIT: RESET 18 (PAUSED), the ordinary stop.
+        assertEquals(toHex(rawFrame(Op.RESET, 0, 3, F_BOTH, le16(18))), toHex(reset.bytes))
+        assertEquals(4L, reset.counter)
         assertTrue(socket.closed)
         assertTrue(r.link.disconnects.single() > reset.sent.returnedNanos)
     }
@@ -795,7 +836,7 @@ class PipeEngineSecureTest {
         assertTrue("disconnect ${ms(cancelledAt, old.link.disconnects.first())} ms after cancel()", ms(cancelledAt, old.link.disconnects.first()) in 150.0..1_000.0)
         val end = r.awaitEnd(old)
         assertFalse("PipeEnd while the RESET call is still blocked", reset.returned)
-        assertEquals(PipeEnd(old.token, PipeEndKind.CANCELLED, PipeError.CANCELLED, unsettled = true, authenticated = true, ready = true), end.end)
+        assertEquals(PipeEnd(old.token, PipeEndKind.CANCELLED, PipeError.PAUSED, unsettled = true, authenticated = true, ready = true), end.end)
 
         val refused = FakeLink(r.clock)
         assertFalse("no session while the old RESET is still inside notify", r.begin(link = refused))
@@ -825,7 +866,7 @@ class PipeEngineSecureTest {
         r.subscribe()
         Poll.until("HELLO completed") { r.link.sent.size == 1 && r.link.sent[0].completedNanos != 0L }
         r.engine.cancel()
-        assertEndedOnce(r, PipeEnd(r.token, PipeEndKind.CANCELLED, PipeError.CANCELLED, unsettled = false, authenticated = false, ready = false))
+        assertEndedOnce(r, PipeEnd(r.token, PipeEndKind.CANCELLED, PipeError.PAUSED, unsettled = false, authenticated = false, ready = false))
         assertEquals(1, r.link.sent.size)
     }
 
@@ -967,7 +1008,7 @@ class PipeEngineSecureTest {
         val ack = r.sync().single()
         val phoneNonce = ack.body.copyOfRange(8, 16)
         assertTrue(phoneNonce.any { it != 0.toByte() })
-        assertEquals(toHex(rawFrame(Op.HELLO_ACK, 0, 0, F_BOTH, P4_NONCE + phoneNonce + hex("0200 2400"))), toHex(ack.bytes))
+        assertEquals(toHex(rawFrame(Op.HELLO_ACK, 0, 0, F_BOTH, P4_NONCE + phoneNonce + hex("0301 2400 01000000"))), toHex(ack.bytes))
 
         // A 25-byte OPEN body (relay.example.com) needs two fragments of at most 24 bytes.
         val name = ascii("relay.example.com")
@@ -1060,7 +1101,7 @@ class PipeEngineSecureTest {
         r.subscribe()
         r.awaitStage("secure")
         r.awaitQuiet()
-        r.send(Op.HELLO, 0, helloBody(r.p4.inner.value, maxStreams = 3))
+        r.send(Op.HELLO, 0, helloBody(r.p4.inner.value, maxStreams = 2))
         assertEndedOnce(r, PipeEnd(r.token, PipeEndKind.PROTOCOL, PipeError.BAD_PROTOCOL, unsettled = false, authenticated = true, ready = false))
         assertEquals(2, r.link.sent.size)
     }

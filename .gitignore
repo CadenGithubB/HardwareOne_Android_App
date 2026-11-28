@@ -26,3 +26,6 @@ keystore.properties
 
 # Scratch / analysis outputs (not part of the app)
 dead-code-candidates.csv
+
+# Kotlin compiler daemon state
+.kotlin/

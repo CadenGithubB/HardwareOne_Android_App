@@ -53,13 +53,15 @@ class PipeExhaustionTest {
         val s = rig.session.find(1)!!
         // Pretend almost 4 GiB already flowed device → relay.
         val near = PipeWire.U32_MAX - PipeWire.WINDOW - 10
-        for (f in listOf("received", "consumed", "creditedConsumed", "receiveLimit", "queuedLimit")) setLong(s, f, near)
+        for (f in listOf("received", "consumed", "receiveLimit", "queuedLimit")) setLong(s, f, near)
         // 100 more bytes arrive and are written to TCP.
         setLong(s, "receiveLimit", near + 100)
         assertEquals(PipeSession.Rx.ACCEPTED, rig.device.send(rig.session, Op.DATA, 1, bytes(100, 7)))
         rig.session.downConsumed(1, 100)
-        // A grant of consumed + 4096 would exceed 0xFFFFFFFF: the session fails instead.
+        // A grant of consumed + 4096 would exceed 0xFFFFFFFF: the session fails instead, at the next
+        // send opportunity (where grants are decided).
         rig.session.tick(10_000)
+        assertEquals(0, rig.session.peek(ByteArray(512), 10_000))
         assertEquals(PipeSession.State.FAILED, rig.session.state)
         assertEquals(PipeError.FLOW_VIOLATION, rig.session.error)
         val frames = drain(rig.session)

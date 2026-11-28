@@ -36,19 +36,49 @@ data class LlmStatus(
             )
         }
 
-        /** Parse `llmmodels json` → the list of available model files. */
-        fun parseModels(json: String): List<String>? {
+        /**
+         * Parse `llmmodels json` (schema 2) → the models the device knows:
+         * `{"schema":2,"models":[{"id","name","backend","sizeKB","storage","available"}]}`.
+         * A model is not necessarily a file on the device any more, so rows are objects and
+         * `id` is what `llmload` takes; `name` is display text.
+         */
+        fun parseModels(json: String): List<LlmModel>? {
             val o = try {
                 JSONObject(json)
             } catch (_: Exception) {
                 return null
             }
             val arr = o.optJSONArray("models") ?: return null
-            return buildList { for (i in 0 until arr.length()) add(arr.optString(i)) }
-                .filter { it.isNotEmpty() }
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val id = m.optString("id")
+                    if (id.isEmpty()) continue
+                    add(
+                        LlmModel(
+                            id = id,
+                            name = m.optString("name").ifEmpty { id },
+                            backend = m.optString("backend"),
+                            sizeKb = m.optLong("sizeKB", 0L),
+                            storage = m.optString("storage"),
+                            available = m.optBoolean("available", true),
+                        ),
+                    )
+                }
+            }
         }
     }
 }
+
+/** One row of `llmmodels json`. Load it by [id]; show [name]. An unavailable model can't be loaded now. */
+data class LlmModel(
+    val id: String,
+    val name: String,
+    val backend: String,
+    val sizeKb: Long,
+    val storage: String,
+    val available: Boolean,
+)
 
 /**
  * Parsed `llmresult json [offset]` reply — incremental generated text since `offset`.

@@ -25,6 +25,22 @@ class PipeStore(context: Context) {
         get() = prefs.getBoolean(KEY_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_ENABLED, value).apply()
 
+    /**
+     * The relay switch: RELAY_ON while a destination is saved. Independent of [enabled]: with the
+     * relay off the link (and the console) stay up and the device stops routing through the phone.
+     */
+    var relayEnabled: Boolean
+        get() = prefs.getBoolean(KEY_RELAY, true)
+        set(value) = prefs.edit().putBoolean(KEY_RELAY, value).apply()
+
+    /**
+     * "Open the console when the phone link is up": the app attaches its console to the link's
+     * console stream by itself whenever the device offers one (unless it is connected directly).
+     */
+    var consoleAuto: Boolean
+        get() = prefs.getBoolean(KEY_CONSOLE_AUTO, true)
+        set(value) = prefs.edit().putBoolean(KEY_CONSOLE_AUTO, value).apply()
+
     /** Wall-clock time of the last authenticated pipe (HELLO_ACK completed locally); 0 = never. */
     var lastAuthenticatedAt: Long
         get() = prefs.getLong(KEY_LAST_AUTH, 0L)
@@ -50,7 +66,7 @@ class PipeStore(context: Context) {
         bump(KEY_CONFIG_VERSION)
     }
 
-    /** The normalised secret bytes ([PipeSecret.normalize]); the caller wipes them. */
+    /** The normalised secret bytes ([PipeSecret.normalize]: a canonical code or a passphrase); the caller wipes them. */
     fun secret(): ByteArray? = secretBox.getBytes()
 
     fun hasSecret(): Boolean = secretBox.hasCiphertext()
@@ -77,6 +93,8 @@ class PipeStore(context: Context) {
     private companion object {
         const val PREFS = "hw_pipe_prefs"
         const val KEY_ENABLED = "enabled"
+        const val KEY_RELAY = "relay_enabled"
+        const val KEY_CONSOLE_AUTO = "console_auto"
         const val KEY_LAST_AUTH = "last_auth_at"
         const val KEY_SECRET_VERSION = "secret_version"
         const val KEY_CONFIG_VERSION = "config_version"

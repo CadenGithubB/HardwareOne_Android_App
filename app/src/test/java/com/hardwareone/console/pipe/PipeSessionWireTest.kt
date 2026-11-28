@@ -34,12 +34,15 @@ class PipeSessionWireTest {
             PipeOp.HELLO to 0x01, PipeOp.HELLO_ACK to 0x02, PipeOp.OPEN to 0x10, PipeOp.OPEN_OK to 0x11,
             PipeOp.OPEN_ERR to 0x12, PipeOp.DATA to 0x20, PipeOp.CREDIT to 0x21, PipeOp.FIN to 0x22,
             PipeOp.CLOSE to 0x23, PipeOp.CLOSE_ACK to 0x24, PipeOp.RESET to 0x25, PipeOp.PING to 0x30,
-            PipeOp.PONG to 0x31,
+            PipeOp.PONG to 0x31, PipeOp.LINK_STATE to 0x32, PipeOp.UNSUPPORTED to 0x33,
         )
         assertEquals(ops.size, PipeOp.entries.size)
         for ((op, code) in ops) assertEquals(op.name, code, op.code)
-        assertEquals(SPEC_ERRORS.size, PipeError.entries.size)
+        // Every named code, plus OTHER (a received code without a name; never a wire value).
+        assertEquals(SPEC_ERRORS.size + 1, PipeError.entries.size)
         SPEC_ERRORS.forEachIndexed { i, error -> assertEquals(error.name, i + 1, error.code) }
+        assertEquals(listOf(0xf0, 0xc0), listOf(PipeWire.FRAME_MUST_UNDERSTAND, PipeWire.FLAG_MUST_UNDERSTAND))
+        assertEquals(listOf(16, 24, 4, 13), listOf(PipeWire.HELLO_SIZE, PipeWire.HELLO_ACK_SIZE, PipeWire.UNSUPPORTED_SIZE, PipeWire.CONTROL_QUEUE))
     }
 
     @Test
@@ -116,7 +119,7 @@ class PipeSessionWireTest {
     fun maxFrame20And512AreTheInclusiveBounds() {
         val small = PipeRig(maxFrame = 20)
         assertEquals(State.AWAIT_HELLO, small.session.state)
-        assertEquals(listOf(20, 20, 16), small.hello().map { it.size })
+        assertEquals(listOf(20, 20, 20), small.hello().map { it.size })
         small.open(1)
         assertEquals(Rx.ACCEPTED, deliver(small.session, small.device.frame(Op.DATA, 1, 0, bytes(8, 0x5a))))
         assertEquals(Rx.BAD_LENGTH, deliver(small.session, small.device.frame(Op.DATA, 1, 0, bytes(9, 0x5a))))
@@ -124,7 +127,7 @@ class PipeSessionWireTest {
 
         val large = PipeRig(maxFrame = 512)
         assertEquals(State.AWAIT_HELLO, large.session.state)
-        assertEquals(listOf(32), large.hello().map { it.size })
+        assertEquals(listOf(36), large.hello().map { it.size })
         large.open(1)
         assertEquals(512, large.session.value)
         assertEquals(Rx.ACCEPTED, deliver(large.session, large.device.frame(Op.DATA, 1, 0, bytes(500, 0x5a))))
@@ -143,7 +146,7 @@ class PipeSessionWireTest {
         assertEquals(
             listOf(
                 norm("01 01 0000 00000000 0800 01 00 | 0807060504030201"),
-                norm("01 01 0000 01000000 0400 02 00 | 02001400"),
+                norm("01 01 0000 01000000 0800 02 00 | 03001400 03000000"),
             ),
             narrow.frames(Op.HELLO, 0, helloBody(20)).map { toHex(it) },
         )
@@ -174,7 +177,7 @@ class PipeSessionWireTest {
     }
 
     /**
-     * The firmware fixture `phone_secure_channel_v1_vectors.json` (ATT MTU 247, so P = 219): the
+     * The firmware fixture `phone_secure_channel_v1_pipe_v2_vectors.json` (ATT MTU 247, so P = 219): the
      * first inner plaintext each way inside the encrypted transcript. The P4's HELLO offers
      * max_value 219 (0x00db) with nonce bytes 01..08; with phone nonce bytes 11..18 the phone's
      * HELLO_ACK must be the fixture's `phone_to_p4_plaintext_hello_ack_hex`, byte for byte.
@@ -186,14 +189,16 @@ class PipeSessionWireTest {
         val p = specFrame(mtu)
         assertEquals(219, p)
         val hello = vector("p4_to_phone_plaintext_hello_hex")
-        assertEquals(norm("01 01 0000 00000000 0c00 03 00 | 0102030405060708 02 00 db00"), toHex(hello))
+        // max_streams 3, CONSOLE_OFFERED, caps 3; the phone answers RELAY_ON | CONSOLE_WANTED, caps 3.
+        assertEquals(norm("01 01 0000 00000000 1000 03 00 | 0102030405060708 03 01 db00 03000000"), toHex(hello))
         val random = FakeRandom(hex("1112131415161718"))
-        val rig = PipeRig(random = random, maxFrame = p)
+        val rig = PipeRig(random = random, maxFrame = p, console = RecordingConsole(), consoleWanted = true)
         val s = rig.session
         assertEquals(Rx.ACCEPTED, deliver(s, hello))
         val frames = drain(s)
         assertEquals(listOf(toHex(vector("phone_to_p4_plaintext_hello_ack_hex"))), frames.map { it.hexString })
-        assertEquals(norm("01 02 0000 00000000 1400 03 00 | 0102030405060708 1112131415161718 02 00 db00"), frames.single().hexString)
+        assertEquals(norm("01 02 0000 00000000 1800 03 00 | 0102030405060708 1112131415161718 03 03 db00 03000000"), frames.single().hexString)
+        assertEquals(3L, s.caps)
         assertEquals("one RNG draw for the phone nonce", 1, random.calls)
         assertEquals(State.READY, s.state)
         assertEquals(219, s.value)
@@ -204,30 +209,30 @@ class PipeSessionWireTest {
 
     /**
      * §6 A: HELLO at the old MTU 503 (V=500), run at maxFrame 500; the HELLO_ACK carries the
-     * injected phone nonce 0x1112131415161718.
+     * injected phone nonce 0x1112131415161718 and caps 1 (no console sink: relay only).
      */
     @Test
     fun goldenHelloAtFrame500GetsExactHelloAck() {
         val rig = PipeRig(maxFrame = 500)
-        assertEquals(Rx.ACCEPTED, deliver(rig.session, "01 01 0000 00000000 0c00 03 00 | 0807060504030201 02 00 f401"))
-        assertDrains(rig.session, "01 02 0000 00000000 1400 03 00 | 0807060504030201 1817161514131211 02 00 f401")
+        assertEquals(Rx.ACCEPTED, deliver(rig.session, "01 01 0000 00000000 1000 03 00 | 0807060504030201 03 00 f401 03000000"))
+        assertDrains(rig.session, "01 02 0000 00000000 1800 03 00 | 0807060504030201 1817161514131211 03 01 f401 01000000")
         assertEquals(State.READY, rig.session.state)
         assertEquals(500, rig.session.value)
     }
 
-    /** §6 B: at frame 20 (the old MTU 23) HELLO arrives as 8+4 bytes and HELLO_ACK leaves as 8+8+4 (flags 01, 00, 02). */
+    /** §6 B: at frame 20 (the old MTU 23) HELLO arrives as 8+8 bytes and HELLO_ACK leaves as 8+8+8 (flags 01, 00, 02). */
     @Test
     fun goldenHelloAtFrame20IsFragmentedBothWays() {
         val rig = PipeRig(maxFrame = 20)
         val s = rig.session
         assertEquals(Rx.ACCEPTED, deliver(s, "01 01 0000 00000000 0800 01 00 | 0807060504030201"))
         assertDrains(s)
-        assertEquals(Rx.ACCEPTED, deliver(s, "01 01 0000 01000000 0400 02 00 | 02001400"))
+        assertEquals(Rx.ACCEPTED, deliver(s, "01 01 0000 01000000 0800 02 00 | 03001400 03000000"))
         assertDrains(
             s,
             "01 02 0000 00000000 0800 01 00 | 0807060504030201",
             "01 02 0000 01000000 0800 00 00 | 1817161514131211",
-            "01 02 0000 02000000 0400 02 00 | 02001400",
+            "01 02 0000 02000000 0800 02 00 | 03011400 01000000",
         )
         assertEquals(20, s.value)
     }
@@ -241,8 +246,8 @@ class PipeSessionWireTest {
     fun goldenSessionAtFrame500() {
         val rig = PipeRig(admit = { t -> if (t.type == ADDR_DNS) PipeError.TARGET_DENIED else null }, maxFrame = 500)
         val s = rig.session
-        assertEquals(Rx.ACCEPTED, deliver(s, "01 01 0000 00000000 0c00 03 00 | 0807060504030201 02 00 f401"))
-        assertDrains(s, "01 02 0000 00000000 1400 03 00 | 0807060504030201 1817161514131211 02 00 f401")
+        assertEquals(Rx.ACCEPTED, deliver(s, "01 01 0000 00000000 1000 03 00 | 0807060504030201 03 00 f401 03000000"))
+        assertDrains(s, "01 02 0000 00000000 1800 03 00 | 0807060504030201 1817161514131211 03 01 f401 01000000")
 
         assertEquals(Rx.ACCEPTED, deliver(s, "01 10 0100 01000000 0c00 03 00 | 00040000 bb01 01 04 c0000201"))
         assertTrue(s.connected(1, 2))
@@ -251,6 +256,7 @@ class PipeSessionWireTest {
             s,
             "01 11 0100 01000000 0400 03 00 | 00040000",
             "01 12 0200 02000000 0200 03 00 | 0400",
+            "01 21 0100 03000000 0400 03 00 | 00100000",
         )
         assertEquals(2, rig.admitted.size)
         assertTarget(rig.admitted[0], ADDR_IPV4, TEST_IPV4, 443)
@@ -261,18 +267,18 @@ class PipeSessionWireTest {
         assertEquals(3, s.downPeek(1, down))
         assertArrayEquals(hex("aabbcc"), down.copyOf(3))
         assertEquals(3, s.tcpRead(1, hex("aabbcc"), 0, 3))
-        assertDrains(s, "01 20 0100 03000000 0300 00 00 | aabbcc")
+        assertDrains(s, "01 20 0100 04000000 0300 00 00 | aabbcc")
 
         // The fixture's PING cookie 0xdeadbeef, echoed at the phone's next sequence number.
         assertEquals(Rx.ACCEPTED, deliver(s, "01 30 0000 04000000 0400 03 00 | efbeadde"))
-        assertDrains(s, "01 31 0000 04000000 0400 03 00 | efbeadde")
+        assertDrains(s, "01 31 0000 05000000 0400 03 00 | efbeadde")
 
         // Production CLOSE carries reason 1 (the P4's normal end of a request); then late copies.
         assertEquals(Rx.ACCEPTED, deliver(s, "01 23 0100 05000000 0200 03 00 | 0100"))
-        assertDrains(s, "01 24 0100 05000000 0000 03 00")
+        assertDrains(s, "01 24 0100 06000000 0000 03 00")
         assertNull(s.find(1))
         assertEquals(Rx.ACCEPTED, deliver(s, "01 23 0100 06000000 0200 03 00 | 0100"))
-        assertDrains(s, "01 24 0100 06000000 0000 03 00")
+        assertDrains(s, "01 24 0100 07000000 0000 03 00")
         assertEquals(Rx.ACCEPTED, deliver(s, "01 20 0200 07000000 0100 00 00 | 01"))
         assertDrains(s)
         assertEquals(State.READY, s.state)
@@ -288,25 +294,25 @@ class PipeSessionWireTest {
         val rig = PipeRig(maxFrame = 20)
         val s = rig.session
         assertEquals(Rx.ACCEPTED, deliver(s, "01 01 0000 00000000 0800 01 00 | 0807060504030201"))
-        assertEquals(Rx.ACCEPTED, deliver(s, "01 01 0000 01000000 0400 02 00 | 02001400"))
+        assertEquals(Rx.ACCEPTED, deliver(s, "01 01 0000 01000000 0800 02 00 | 03001400 03000000"))
         assertDrains(
             s,
             "01 02 0000 00000000 0800 01 00 | 0807060504030201",
             "01 02 0000 01000000 0800 00 00 | 1817161514131211",
-            "01 02 0000 02000000 0400 02 00 | 02001400",
+            "01 02 0000 02000000 0800 02 00 | 03011400 01000000",
         )
 
         assertEquals(Rx.ACCEPTED, deliver(s, "01 10 0100 02000000 0800 01 00 | 00040000bb010104"))
         assertEquals(Rx.ACCEPTED, deliver(s, "01 10 0100 03000000 0400 02 00 | c0000201"))
         assertDrains(s) // nothing before the TCP connect
         assertTrue(s.connected(1, 2))
-        assertDrains(s, "01 11 0100 03000000 0400 03 00 | 00040000")
+        assertDrains(s, "01 11 0100 03000000 0400 03 00 | 00040000", "01 21 0100 04000000 0400 03 00 | 00100000")
 
         assertEquals(Rx.ACCEPTED, deliver(s, "01 10 0200 04000000 0800 01 00 | 00040000bb010210"))
         assertEquals(Rx.ACCEPTED, deliver(s, "01 10 0200 05000000 0800 00 00 | 20010db800000000"))
         assertEquals(Rx.ACCEPTED, deliver(s, "01 10 0200 06000000 0800 02 00 | 0000000000000001"))
         s.connectFailed(2, PipeError.CONNECT_FAILED)
-        assertDrains(s, "01 12 0200 04000000 0200 03 00 | 0700")
+        assertDrains(s, "01 12 0200 05000000 0200 03 00 | 0700")
 
         assertEquals(Rx.ACCEPTED, deliver(s, "01 10 0300 07000000 0800 01 00 | 00040000fb20030d"))
         assertEquals(Rx.ACCEPTED, deliver(s, "01 10 0300 08000000 0800 00 00 | 72656c61792e6578"))
@@ -329,24 +335,24 @@ class PipeSessionWireTest {
         val rig = PipeRig(random = FakeRandom(hex("0900000000000000")), maxFrame = 20)
         val s = rig.session
         assertEquals(Rx.ACCEPTED, deliver(s, "01 01 0000 00000000 0800 01 00 | 0102030405060708"))
-        assertEquals(Rx.ACCEPTED, deliver(s, "01 01 0000 01000000 0400 02 00 | 02001400"))
+        assertEquals(Rx.ACCEPTED, deliver(s, "01 01 0000 01000000 0800 02 00 | 03001400 03000000"))
         assertDrains(
             s,
             "01 02 0000 00000000 0800 01 00 | 0102030405060708",
             "01 02 0000 01000000 0800 00 00 | 0900000000000000",
-            "01 02 0000 02000000 0400 02 00 | 02001400",
+            "01 02 0000 02000000 0800 02 00 | 03011400 01000000",
         )
         assertEquals(Rx.ACCEPTED, deliver(s, "01 10 0100 02000000 0800 01 00 | 00040000bb010104"))
         assertEquals(Rx.ACCEPTED, deliver(s, "01 10 0100 03000000 0400 02 00 | c0000201"))
         assertTarget(rig.admitted.single(), ADDR_IPV4, TEST_IPV4, 443)
         assertTrue(s.connected(1, 1))
-        assertDrains(s, "01 11 0100 03000000 0400 03 00 | 00040000")
+        assertDrains(s, "01 11 0100 03000000 0400 03 00 | 00040000", "01 21 0100 04000000 0400 03 00 | 00100000")
     }
 
     /**
      * §6 C, firmware GHX: HELLO nonce 51…51 and phone nonce 22…22, now with max_value = P at each
      * stage-4 MTU (64 is the floor, 244 the G2+phone mode, 517 standalone). From P = 36 up a
-     * 20-byte HELLO_ACK body always fits one frame, so the ACK is a single FIRST|LAST frame.
+     * 24-byte HELLO_ACK body always fits one frame, so the ACK is a single FIRST|LAST frame.
      */
     @Test
     fun goldenGattHarnessHelloAtEachStage4Mtu() {
@@ -355,7 +361,7 @@ class PipeSessionWireTest {
             val rig = PipeRig(random = FakeRandom(hex("2222222222222222")), maxFrame = p)
             val hello = helloBody(p, nonce = hex("5151515151515151"))
             assertEquals("MTU $mtu", Rx.ACCEPTED, rig.device.send(rig.session, Op.HELLO, 0, hello))
-            val ack = hex("5151515151515151 2222222222222222 02 00") + le16(p)
+            val ack = hex("5151515151515151 2222222222222222 03 01") + le16(p) + le32(1)
             val expected = Device(p).frames(Op.HELLO_ACK, 0, ack).map { toHex(it) }
             assertEquals("MTU $mtu", listOf(toHex(rawFrame(Op.HELLO_ACK, 0, 0, F_BOTH, ack))), expected)
             assertEquals("MTU $mtu", expected, drain(rig.session).map { it.hexString })
@@ -372,7 +378,7 @@ class PipeSessionWireTest {
         assertEquals("a healthy session has no failure frame", 0, s.failureFrame(out))
         // This PING's PONG is queued but never submitted, so its sequence number stays unused.
         assertEquals(Rx.ACCEPTED, rig.device.send(s, Op.PING, 0, hex("01020304")))
-        assertEquals(Rx.REJECTED, deliver(s, rig.device.frame(0x40, 0, F_BOTH)))
+        assertEquals(Rx.REJECTED, deliver(s, rig.device.frame(Op.DATA, 0, 0, hex("01"))))
         assertFailed(s, PipeError.BAD_PROTOCOL)
         val n = s.failureFrame(out)
         assertEquals(norm("01 25 0000 01000000 0200 03 00 | 0100"), toHex(out.copyOf(n)))
@@ -380,8 +386,9 @@ class PipeSessionWireTest {
         val bad = ready()
         val frame = rawFrame(Op.PING, 0, bad.device.seq, F_BOTH, hex("01020304"), version = 2)
         assertEquals(Rx.REJECTED, deliver(bad.session, frame))
+        // Another version byte after READY is a protocol error (only a HELLO gets the version signal).
         val m = bad.session.failureFrame(out)
-        assertEquals(norm("01 25 0000 01000000 0200 03 00 | 0200"), toHex(out.copyOf(m)))
+        assertEquals(norm("01 25 0000 01000000 0200 03 00 | 0100"), toHex(out.copyOf(m)))
     }
 
     /** §3: at frame 20 a 253-byte DNS OPEN is 33 fragments (32×8 + 5) and reassembles intact. */
@@ -401,19 +408,19 @@ class PipeSessionWireTest {
 
     /**
      * R9: HELLO_ACK's max_value is min(the phone's maxFrame, the offer), whatever the two are, and
-     * the 20-byte body is framed at that choice: 20 + 20 + 16 bytes at 20, 24 + 20 at 24, one
-     * 32-byte frame from 32 up.
+     * the 24-byte body is framed at that choice: 20 + 20 + 20 bytes at 20, 28 + 20 at 28, one
+     * 36-byte frame from 36 up.
      */
     @Test
     fun helloAckChoosesSmallerOfMaxFrameAndOffer() {
         // (phone maxFrame, device offer, chosen max_value, HELLO_ACK frame sizes)
         data class Case(val maxFrame: Int, val offer: Int, val chosen: Int, val frameSizes: List<Int>)
-        val one = listOf(32)
+        val one = listOf(36)
         val cases = listOf(
-            Case(20, 20, 20, listOf(20, 20, 16)), Case(61, 61, 61, one), Case(241, 241, 241, one),
+            Case(20, 20, 20, listOf(20, 20, 20)), Case(61, 61, 61, one), Case(241, 241, 241, one),
             Case(244, 244, 244, one), Case(500, 500, 500, one), Case(512, 512, 512, one),
             Case(244, 500, 244, one), Case(61, 512, 61, one), Case(512, 100, 100, one),
-            Case(512, 20, 20, listOf(20, 20, 16)), Case(24, 512, 24, listOf(24, 20)),
+            Case(512, 20, 20, listOf(20, 20, 20)), Case(28, 512, 28, listOf(28, 20)),
         )
         for ((maxFrame, offer, chosen, frameSizes) in cases) {
             val what = "maxFrame $maxFrame offer $offer"
@@ -422,8 +429,8 @@ class PipeSessionWireTest {
             val frames = rig.hello(offer)
             val ack = messagesOf(frames).single()
             assertEquals(what, chosen, u16(ack.body, 18))
-            assertEquals(what, 2, ack.body[16].toInt())
-            assertEquals(what, 0, ack.body[17].toInt())
+            assertEquals(what, 3, ack.body[16].toInt())
+            assertEquals("$what: RELAY_ON", 1, ack.body[17].toInt())
             assertEquals(what, chosen, rig.session.value)
             assertEquals(what, frameSizes, frames.map { it.size })
         }
@@ -439,7 +446,7 @@ class PipeSessionWireTest {
             rig.session,
             "01 02 0000 00000000 0800 01 00 | 0807060504030201",
             "01 02 0000 01000000 0800 00 00 | 1817161514131211",
-            "01 02 0000 02000000 0400 02 00 | 02001400",
+            "01 02 0000 02000000 0800 02 00 | 03011400 01000000",
         )
     }
 
@@ -467,7 +474,7 @@ class PipeSessionWireTest {
         val frames = drain(s)
         assertEquals(listOf(100, 100, 36), frames.map { it.size })
         assertTrue(frames.all { it.op == Op.DATA && it.id == 1 && it.flags == 0 })
-        assertEquals(listOf(2L, 3L, 4L), frames.map { it.seq })
+        assertEquals("after HELLO_ACK, OPEN_OK and the first CREDIT", listOf(3L, 4L, 5L), frames.map { it.seq })
         assertArrayEquals(up, frames.map { it.body }.reduce { a, b -> a + b })
     }
 
@@ -509,13 +516,13 @@ class PipeSessionWireTest {
             val what = "P $p offer $offer"
             val rig = PipeRig(maxFrame = p)
             rig.device.value = offer
-            val ack = P4_NONCE + PHONE_NONCE + hex("02 00") + le16(chosen)
+            val ack = P4_NONCE + PHONE_NONCE + hex("03 01") + le16(chosen) + le32(1)
             assertEquals(what, Device(chosen).frames(Op.HELLO_ACK, 0, ack).map { toHex(it) }, rig.hello(offer).map { it.hexString })
             assertEquals(what, chosen, rig.session.value)
             assertEquals(what, State.READY, rig.session.state)
         }
-        // The 36-byte floor needs no HELLO_ACK fragmentation; only an offer below 32 brings it back.
-        assertEquals(listOf(norm("01 02 0000 00000000 1400 03 00 | 0807060504030201 1817161514131211 02 00 2400")),
+        // The 36-byte floor needs no HELLO_ACK fragmentation; only an offer below 36 brings it back.
+        assertEquals(listOf(norm("01 02 0000 00000000 1800 03 00 | 0807060504030201 1817161514131211 03 01 2400 01000000")),
             PipeRig(maxFrame = 36).hello().map { it.hexString })
     }
 
@@ -544,7 +551,8 @@ class PipeSessionWireTest {
         assertTarget(rig.admitted.single(), ADDR_DNS, ascii(name), 8443)
         assertEquals(12L, s.rxSequence)
         assertTrue(s.connected(1, 2))
-        assertDrains(s, "01 11 0100 01000000 0400 03 00 | 00040000")
+        // OPEN_OK 1024, then at once the first CREDIT (consumed 0 + 4096).
+        assertDrains(s, "01 11 0100 01000000 0400 03 00 | 00040000", "01 21 0100 02000000 0400 03 00 | 00100000")
         assertEquals(State.READY, s.state)
     }
 
@@ -607,15 +615,24 @@ class PipeSessionWireTest {
     }
 
     @Test
-    fun versionTwoFailsWithUnsupportedVersion() {
-        val early = PipeRig(maxFrame = 512)
-        assertEquals(Rx.REJECTED, deliver(early.session, rawFrame(Op.HELLO, 0, 0, F_BOTH, helloBody(512), version = 2)))
-        assertFailed(early.session, PipeError.UNSUPPORTED_VERSION)
+    fun anotherVersionGetsTheVersionSignalBeforeReadyAndFailsAfter() {
+        // Before HELLO_ACK: the version signal (a v1-header stream-0 RESET 2) is the only frame, then the end.
+        for (version in listOf(0, 2, 0xff)) {
+            val early = PipeRig(maxFrame = 512)
+            assertEquals(Rx.ACCEPTED, deliver(early.session, rawFrame(Op.HELLO, 0, 0, F_BOTH, helloBody(512), version = version)))
+            assertEquals(State.ENDING, early.session.state)
+            assertEquals("nothing from the P4 matters now", Rx.ACCEPTED, deliver(early.session, rawFrame(Op.PING, 0, 1, F_BOTH, hex("01020304"))))
+            assertDrains(early.session, "01 25 0000 00000000 0200 03 00 | 0200")
+            assertEquals(State.FAILED, early.session.state)
+            assertEquals(PipeSession.EndKind.VERSION, early.session.endKind)
+            assertEquals(PipeError.UNSUPPORTED_VERSION, early.session.error)
+            assertEquals("no second RESET", 0, early.session.failureFrame(ByteArray(32)))
+        }
 
         val rig = ready()
         val ping = rawFrame(Op.PING, 0, rig.device.seq, F_BOTH, hex("01020304"), version = 2)
         assertEquals(Rx.REJECTED, deliver(rig.session, ping))
-        assertFailed(rig.session, PipeError.UNSUPPORTED_VERSION)
+        assertFailed(rig.session, PipeError.BAD_PROTOCOL)
 
         for (version in listOf(0, 0xff)) {
             val other = ready()
@@ -626,12 +643,14 @@ class PipeSessionWireTest {
     }
 
     @Test
-    fun nonzeroReservedByteIsRejected() {
+    fun nonzeroReservedByteIsIgnored() {
+        // Firmware 1.0: header byte 11 is reserved, sent 0 and ignored on receipt.
         for (reserved in listOf(1, 0x80, 0xff)) {
             val rig = ready()
             val ping = rawFrame(Op.PING, 0, rig.device.seq, F_BOTH, hex("01020304"), reserved = reserved)
-            assertEquals("reserved $reserved", Rx.REJECTED, deliver(rig.session, ping))
-            assertFailed(rig.session, PipeError.BAD_PROTOCOL)
+            assertEquals("reserved $reserved", Rx.ACCEPTED, deliver(rig.session, ping))
+            assertDrains(rig.session, "01 31 0000 01000000 0400 03 00 | 01020304")
+            assertEquals(State.READY, rig.session.state)
         }
     }
 
@@ -671,24 +690,37 @@ class PipeSessionWireTest {
     }
 
     @Test
-    fun unknownOpcodesAreRejected() {
-        val known = setOf(0x01, 0x02, 0x10, 0x11, 0x12, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31)
+    fun unknownOpcodesAfterReadyAreAnsweredUnsupported() {
+        val known = setOf(0x01, 0x02, 0x10, 0x11, 0x12, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31, 0x32, 0x33)
         for (op in 0..0xff) {
             if (op in known) continue
             for (id in listOf(0, 1)) {
                 val rig = opened()
-                assertEquals("op $op id $id", Rx.REJECTED, rig.device.send(rig.session, op, id, hex("00040000")))
-                assertFailed(rig.session, PipeError.BAD_PROTOCOL)
+                assertEquals("op $op id $id", Rx.ACCEPTED, rig.device.send(rig.session, op, id, hex("00040000")))
+                val answers = messagesOf(drain(rig.session)).filter { it.op == Op.UNSUPPORTED }
+                assertEquals("op $op id $id", listOf(0 to toHex(byteArrayOf(op.toByte(), 0) + le16(id))), answers.map { it.id to toHex(it.body) })
+                assertEquals(State.READY, rig.session.state)
+                assertTrue("op $op id $id: the stream is untouched", rig.session.find(1) != null)
             }
         }
     }
 
     @Test
-    fun dataWithAnyFlagIsRejected() {
-        for (flags in listOf(F_FIRST, F_LAST, F_BOTH, 0x04, 0x80)) {
+    fun dataWithFirstOrLastIsRejectedReservedBitsIgnoredMustUnderstandFails() {
+        for (flags in listOf(F_FIRST, F_LAST, F_BOTH, 0x07)) {
             val rig = opened()
             assertEquals("flags $flags", Rx.REJECTED, deliver(rig.session, rig.device.frame(Op.DATA, 1, flags, hex("aabbcc"))))
             assertFailed(rig.session, PipeError.BAD_PROTOCOL)
+        }
+        for (flags in listOf(0x04, 0x08, 0x0c)) {
+            val rig = opened()
+            assertEquals("flags $flags", Rx.ACCEPTED, deliver(rig.session, rig.device.frame(Op.DATA, 1, flags, hex("aabbcc"))))
+            assertEquals(3, rig.session.find(1)!!.downBuffered)
+        }
+        for (flags in listOf(0x10, 0x80, 0x8c)) {
+            val rig = opened()
+            assertEquals("flags $flags", Rx.REJECTED, deliver(rig.session, rig.device.frame(Op.DATA, 1, flags, hex("aabbcc"))))
+            assertFailed(rig.session, PipeError.MUST_UNDERSTAND)
         }
     }
 
@@ -707,11 +739,19 @@ class PipeSessionWireTest {
     }
 
     @Test
-    fun controlFlagsBeyondFirstAndLastAreRejected() {
-        for (flags in listOf(0x04, 0x07, 0x08, 0x40, 0x80, 0x83, 0xff)) {
+    fun controlFlagsBeyondFirstAndLastAreIgnoredOrMustUnderstand() {
+        // Bits 2-3 reserved (ignored), 4-7 must-understand (MUST_UNDERSTAND, RESET 19).
+        for (flags in listOf(0x07, 0x0b, 0x0f)) {
+            val rig = ready()
+            assertEquals("flags $flags", Rx.ACCEPTED, deliver(rig.session, rig.device.frame(Op.PING, 0, flags, hex("01020304"))))
+            assertDrains(rig.session, "01 31 0000 01000000 0400 03 00 | 01020304")
+        }
+        for (flags in listOf(0x13, 0x43, 0x80, 0x83, 0xff)) {
             val rig = ready()
             assertEquals("flags $flags", Rx.REJECTED, deliver(rig.session, rig.device.frame(Op.PING, 0, flags, hex("01020304"))))
-            assertFailed(rig.session, PipeError.BAD_PROTOCOL)
+            assertFailed(rig.session, PipeError.MUST_UNDERSTAND)
+            val out = ByteArray(32)
+            assertEquals(norm("01 25 0000 01000000 0200 03 00 | 1300"), toHex(out.copyOf(rig.session.failureFrame(out))))
         }
     }
 
@@ -737,9 +777,8 @@ class PipeSessionWireTest {
         val early = PipeRig(maxFrame = 512)
         assertEquals(Rx.REJECTED, deliver(early.session, early.device.frame(Op.RESET, 0, F_LAST, le16(5))))
         assertFailed(early.session, PipeError.BAD_PROTOCOL)
-        val out = ByteArray(512)
-        val n = early.session.failureFrame(out)
-        assertEquals(norm("01 25 0000 00000000 0200 03 00 | 0100"), toHex(out.copyOf(n)))
+        // No HELLO_ACK went out: nothing is safe to send.
+        assertEquals(0, early.session.failureFrame(ByteArray(512)))
     }
 
     @Test
@@ -848,7 +887,7 @@ class PipeSessionWireTest {
         val rig = opened()
         val s = rig.session
         assertEquals(Rx.ACCEPTED, rig.device.send(s, Op.CLOSE, 1, le16(1)))
-        assertDrains(s, "01 24 0100 02000000 0000 03 00")
+        assertDrains(s, "01 24 0100 03000000 0000 03 00")
         // The device's own CLOSE_ACK for the now-retired stream is discarded, not an error.
         assertEquals(Rx.ACCEPTED, deliver(s, rig.device.frame(Op.CLOSE_ACK, 1, F_BOTH)))
         assertDrains(s)
@@ -931,13 +970,27 @@ class PipeSessionWireTest {
     }
 
     @Test
-    fun helloMustOfferExactlyTwoStreams() {
-        for (streams in listOf(0, 1, 3, 255)) assertHelloRejected(helloBody(512, maxStreams = streams))
+    fun helloMustOfferExactlyThreeStreams() {
+        // Two is a v1 P4: refused as BAD_PROTOCOL like the firmware's reference phone (hw1peer inner.py).
+        for (streams in listOf(0, 1, 2, 4, 255)) assertHelloRejected(helloBody(512, maxStreams = streams))
     }
 
     @Test
-    fun helloReservedByteMustBeZero() {
-        for (reserved in listOf(1, 0x80)) assertHelloRejected(helloBody(512, reserved = reserved))
+    fun helloFlagBitsUnknownAreIgnoredAndMustUnderstandFail() {
+        // The P4 flag byte: bit 0 is CONSOLE_OFFERED; bits 1-5 are ignored; 0xC0 must-understand.
+        // (No console sink here, so CONSOLE_OFFERED itself reads 0: no common console bit.)
+        for (flags in listOf(2, 0x3e, 0x3f)) {
+            val rig = PipeRig(maxFrame = 512)
+            assertEquals(Rx.ACCEPTED, rig.device.send(rig.session, Op.HELLO, 0, helloBody(512, reserved = flags)))
+            assertEquals(State.READY, rig.session.state)
+            assertEquals(0, rig.session.deviceFlags)
+        }
+        for (flags in listOf(0x40, 0x80, 0xff)) {
+            val rig = PipeRig(maxFrame = 512)
+            assertEquals(Rx.REJECTED, rig.device.send(rig.session, Op.HELLO, 0, helloBody(512, reserved = flags)))
+            assertFailed(rig.session, PipeError.MUST_UNDERSTAND)
+            assertEquals("no HELLO_ACK went out", 0, rig.session.failureFrame(ByteArray(32)))
+        }
     }
 
     @Test
@@ -946,9 +999,14 @@ class PipeSessionWireTest {
     }
 
     @Test
-    fun helloBodyMustBeTwelveBytes() {
+    fun helloBodyMustBeAtLeastSixteenBytes() {
+        // A pre-1.0 P4's 12-byte HELLO (no capability word) is BAD_PROTOCOL; longer is fine.
         assertHelloRejected(helloBody(512).copyOf(11))
-        assertHelloRejected(helloBody(512) + byteArrayOf(0))
+        assertHelloRejected(helloBody(512).copyOf(12))
+        assertHelloRejected(helloBody(512).copyOf(15))
+        val rig = PipeRig(maxFrame = 512)
+        assertEquals(Rx.ACCEPTED, rig.device.send(rig.session, Op.HELLO, 0, helloBody(512) + byteArrayOf(0)))
+        assertEquals(State.READY, rig.session.state)
     }
 
     @Test
@@ -990,7 +1048,7 @@ class PipeSessionWireTest {
         val expected = listOf(
             norm("01 02 0000 00000000 0800 01 00 | 0807060504030201"),
             norm("01 02 0000 01000000 0800 00 00 | 1817161514131211"),
-            norm("01 02 0000 02000000 0400 02 00 | 02001400"),
+            norm("01 02 0000 02000000 0800 02 00 | 03011400 01000000"),
         )
         for ((i, frame) in expected.withIndex()) {
             val n = s.peek(out)
@@ -1003,7 +1061,7 @@ class PipeSessionWireTest {
         assertEquals(Rx.ACCEPTED, rig.device.send(s, Op.PING, 0, hex("01020304")))
         assertDrains(s, "01 31 0000 03000000 0400 03 00 | 01020304")
         assertTrue(s.helloAckSent)
-        assertEquals(Rx.REJECTED, deliver(s, rig.device.frame(0x40, 0, F_BOTH)))
+        assertEquals(Rx.REJECTED, deliver(s, rig.device.frame(Op.DATA, 0, 0, hex("01"))))
         assertFailed(s, PipeError.BAD_PROTOCOL)
         assertTrue("a failure keeps it", s.helloAckSent)
         assertEquals(norm("01 25 0000 04000000 0200 03 00 | 0100"), toHex(out.copyOf(s.failureFrame(out))))
@@ -1044,7 +1102,7 @@ class PipeSessionWireTest {
             Triple(Op.DATA, 1, hex("aabbcc")),
             Triple(Op.CREDIT, 1, le32(2048)),
             Triple(Op.CLOSE, 1, le16(1)),
-            Triple(Op.HELLO_ACK, 0, P4_NONCE + PHONE_NONCE + hex("0200 0002")),
+            Triple(Op.HELLO_ACK, 0, P4_NONCE + PHONE_NONCE + hex("0300 0002 03000000")),
         )
         for ((op, id, body) in cases) {
             val rig = PipeRig(maxFrame = 512)
@@ -1063,19 +1121,22 @@ class PipeSessionWireTest {
         val s = rig.session
         assertEquals(Rx.ACCEPTED, rig.device.send(s, Op.PING, 0, hex("efbeadde")))
         assertDrains(s, "01 31 0000 01000000 0400 03 00 | efbeadde")
+        // PONG is a snapshot (as on the P4): an unsent PONG takes the newer cookie in place.
         assertEquals(Rx.ACCEPTED, rig.device.send(s, Op.PING, 0, hex("01020304")))
         assertEquals(Rx.ACCEPTED, rig.device.send(s, Op.PING, 0, hex("00000000")))
-        assertDrains(
-            s,
-            "01 31 0000 02000000 0400 03 00 | 01020304",
-            "01 31 0000 03000000 0400 03 00 | 00000000",
-        )
+        assertDrains(s, "01 31 0000 02000000 0400 03 00 | 00000000")
+        assertEquals(Rx.ACCEPTED, rig.device.send(s, Op.PING, 0, hex("05060708")))
+        assertDrains(s, "01 31 0000 03000000 0400 03 00 | 05060708")
         assertDrains(s)
     }
 
     @Test
-    fun pingMustBeFourBytesOnStreamZero() {
-        for (body in listOf(ByteArray(0), hex("010203"), hex("0102030405"))) {
+    fun pingMustBeAtLeastFourBytesOnStreamZero() {
+        // A longer PING is answered with its first 4 bytes.
+        val long = ready()
+        assertEquals(Rx.ACCEPTED, long.device.send(long.session, Op.PING, 0, hex("0102030405")))
+        assertDrains(long.session, "01 31 0000 01000000 0400 03 00 | 01020304")
+        for (body in listOf(ByteArray(0), hex("010203"))) {
             val rig = ready()
             assertEquals(toHex(body), Rx.REJECTED, rig.device.send(rig.session, Op.PING, 0, body))
             assertFailed(rig.session, PipeError.BAD_PROTOCOL)
@@ -1098,7 +1159,8 @@ class PipeSessionWireTest {
         fun pinged(): Pair<PipeRig, ByteArray> {
             val rig = opened()
             assertTrue(rig.session.tick(6_000))
-            val ping = drain(rig.session).single()
+            // The relay PING is decided at the send opportunity: 5 s without a P4 frame.
+            val ping = drain(rig.session, now = 6_000).single()
             assertEquals(Op.PING, ping.op)
             assertEquals(0, ping.id)
             assertEquals(F_BOTH, ping.flags)
@@ -1132,11 +1194,19 @@ class PipeSessionWireTest {
     }
 
     @Test
-    fun streamZeroResetWithUnknownCodeOrLengthIsProtocolError() {
-        for (body in listOf(le16(0), le16(16), le16(0xffff), hex("0500 00"))) {
+    fun streamZeroResetWithCodeZeroOrShortIsProtocolErrorAndUnknownCodeIsOther() {
+        for (body in listOf(le16(0), hex("05"), ByteArray(0))) {
             val rig = opened()
             assertEquals(toHex(body), Rx.REJECTED, rig.device.send(rig.session, Op.RESET, 0, body))
             assertFailed(rig.session, PipeError.BAD_PROTOCOL)
+            assertEquals(PipeSession.EndKind.FAILED, rig.session.endKind)
+        }
+        for ((body, code) in listOf(le16(20) to 20, le16(0xffff) to 0xffff, hex("0500 00") to 5)) {
+            val rig = opened()
+            assertEquals(toHex(body), Rx.REJECTED, rig.device.send(rig.session, Op.RESET, 0, body))
+            assertFailed(rig.session, PipeError.received(code))
+            assertEquals(PipeSession.EndKind.PEER_RESET, rig.session.endKind)
+            assertEquals(code, rig.session.errorCode)
         }
     }
 
@@ -1163,7 +1233,7 @@ class PipeSessionWireTest {
     @Test
     fun phoneToDeviceMessagesFromDeviceAreRejected() {
         val cases = listOf(
-            Triple(Op.HELLO_ACK, 0, P4_NONCE + PHONE_NONCE + hex("0200 0002")),
+            Triple(Op.HELLO_ACK, 0, P4_NONCE + PHONE_NONCE + hex("0300 0002 03000000")),
             Triple(Op.OPEN_OK, 1, le32(1024)),
             Triple(Op.OPEN_ERR, 1, le16(7)),
         )
@@ -1321,12 +1391,13 @@ class PipeSessionWireTest {
     private companion object {
         const val U32_MAX = 0xFFFF_FFFFL
 
-        /** Error codes 1..15 in the order of the v1 error table (handoff "EOF, close, errors"). */
+        /** Error codes 1..19 in the order of the v1 error table (handoff "EOF, close, errors"). */
         val SPEC_ERRORS = listOf(
             PipeError.BAD_PROTOCOL, PipeError.UNSUPPORTED_VERSION, PipeError.NOT_AUTHORIZED,
             PipeError.TARGET_DENIED, PipeError.VPN_UNAVAILABLE, PipeError.DNS_FAILED, PipeError.CONNECT_FAILED,
             PipeError.CONNECT_TIMEOUT, PipeError.BUSY, PipeError.NO_RESOURCES, PipeError.TCP_IO,
             PipeError.FLOW_VIOLATION, PipeError.DEADLINE, PipeError.CANCELLED, PipeError.DISPLAY_PRIORITY,
+            PipeError.SERVICE_OFF, PipeError.UNSUPPORTED, PipeError.PAUSED, PipeError.MUST_UNDERSTAND,
         )
     }
 }

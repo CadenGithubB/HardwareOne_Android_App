@@ -88,7 +88,8 @@ class PipeSessionStreamTest {
         // Both OPEN.
         assertTrue(h.session.connected(1, T0 + 4))
         assertTrue(h.session.connected(2, T0 + 4))
-        assertEquals(listOf("OPEN_OK#1=1024", "OPEN_OK#2=1024"), h.texts())
+        // Each OPEN_OK is followed by the first CREDIT (consumed 0 + 4096), decided at the same send opportunity.
+        assertEquals(listOf("OPEN_OK#1=1024", "OPEN_OK#2=1024", "CREDIT#1=4096", "CREDIT#2=4096"), h.texts())
         assertEquals(Rx.ACCEPTED, h.open(4, T0 + 5))
         assertEquals(2, h.admitted.size)
         assertEquals(listOf("OPEN_ERR#4=$E_BUSY"), h.texts())
@@ -144,7 +145,7 @@ class PipeSessionStreamTest {
 
         // Other traffic, retired-ID traffic and stream ends leave it alone.
         assertTrue(h.session.connected(1, T0 + 5))
-        assertEquals(listOf("OPEN_OK#1=1024"), h.texts())
+        assertEquals(listOf("OPEN_OK#1=1024", "CREDIT#1=4096"), h.texts())
         h.pump(1, pattern(30, 1), T0 + 6)
         assertEquals(Rx.ACCEPTED, h.control(OP_CLOSE, 3, u16(1), T0 + 7))
         assertEquals(listOf("CLOSE_ACK#3"), h.texts())
@@ -408,7 +409,7 @@ class PipeSessionStreamTest {
         assertEquals(0, h.session.liveStreams)
         assertFalse("the late socket must be closed, not announced", h.session.connected(1, T0 + 3))
         h.session.connectFailed(1, PipeError.CONNECT_FAILED)
-        assertTrue(h.session.tick(T0 + 1 + 3_000))
+        assertTrue(h.tick(T0 + 1 + 3_000))
         assertEquals("no OPEN_OK or OPEN_ERR after CLOSE_ACK", emptyList<String>(), h.texts())
         assertEquals(PipeSession.State.READY, h.session.state)
     }
@@ -422,7 +423,7 @@ class PipeSessionStreamTest {
         assertEquals(emptyList<String>(), h.texts())
         assertNull(h.session.find(1))
         assertFalse(h.session.connected(1, T0 + 3))
-        assertTrue(h.session.tick(T0 + 1 + 3_000))
+        assertTrue(h.tick(T0 + 1 + 3_000))
         assertEquals(emptyList<String>(), h.texts())
         assertEquals(PipeSession.State.READY, h.session.state)
     }
@@ -457,10 +458,10 @@ class PipeSessionStreamTest {
         h.hello()
         val openedAt = T0 + 10
         assertEquals(Rx.ACCEPTED, h.open(1, openedAt))
-        assertTrue(h.session.tick(openedAt + 2_499))
+        assertTrue(h.tick(openedAt + 2_499))
         assertEquals(emptyList<String>(), h.texts())
         assertEquals(StreamState.CONNECTING, h.stream(1).state)
-        assertTrue(h.session.tick(openedAt + 2_500))
+        assertTrue(h.tick(openedAt + 2_500))
         assertEquals(listOf("OPEN_ERR#1=$E_CONNECT_TIMEOUT"), h.texts())
         assertNull(h.session.find(1))
         assertFalse(h.session.connected(1, openedAt + 2_501))
@@ -484,15 +485,15 @@ class PipeSessionStreamTest {
         assertEquals(Rx.ACCEPTED, h.push(h.frame(OP_OPEN, 1, 0, body, 24, 24), T0 + 500))
         assertEquals(Rx.ACCEPTED, h.push(h.frame(OP_OPEN, 1, LAST, body, 48, 8), T0 + 1_000))
         assertEquals(Rx.ACCEPTED, h.open(2, T0 + 1_500))
-        assertTrue(h.session.tick(T0 + 3_499))
+        assertTrue(h.tick(T0 + 3_499))
         assertEquals("2.5 s from T0 is not 2.5 s from the LAST fragment", emptyList<String>(), h.texts())
-        assertTrue(h.session.tick(T0 + 3_500))
+        assertTrue(h.tick(T0 + 3_500))
         assertEquals(listOf("OPEN_ERR#1=$E_CONNECT_TIMEOUT"), h.texts())
         assertEquals(StreamState.CONNECTING, h.stream(2).state)
         assertTrue(h.session.connected(2, T0 + 3_999))
-        assertEquals(listOf("OPEN_OK#2=1024"), h.texts())
-        assertTrue(h.session.tick(T0 + 4_000))
-        assertTrue(h.session.tick(T0 + 9_000))
+        assertEquals(listOf("OPEN_OK#2=1024", "CREDIT#2=4096"), h.texts())
+        assertTrue(h.tick(T0 + 4_000))
+        assertTrue(h.tick(T0 + 9_000))
         assertEquals(StreamState.OPEN, h.stream(2).state)
         assertEquals(listOf(OP_PING), h.drain().map { it.op })
         assertEquals(PipeSession.State.READY, h.session.state)
@@ -513,7 +514,7 @@ class PipeSessionStreamTest {
         assertEquals(1024L, h.stream(1).receiveLimit)
         assertEquals(1024L, h.stream(1).peerLimit)
         h.session.connected(1, T0 + 3)
-        assertEquals("one OPEN_OK per OPEN", emptyList<String>(), h.texts())
+        assertEquals("one OPEN_OK per OPEN (then the first CREDIT)", listOf("CREDIT#1=4096"), h.texts())
     }
 
     /**
@@ -547,15 +548,16 @@ class PipeSessionStreamTest {
     fun deviceDataUpToTheOpenOkLimitIsAcceptedAndOneByteMoreIsAFlowViolation() {
         val h = Device()
         h.hello()
+        // OPEN_OK grants 1024 and the CREDIT right behind it 4096: the device's allowance is 4096.
         val s = h.openStream(1, T0)
-        assertEquals(1024L, s.receiveLimit)
-        val bytes = pattern(1024, 7)
+        assertEquals(4096L, s.receiveLimit)
+        val bytes = pattern(4096, 7)
         h.pump(1, bytes, T0 + 1)
-        assertEquals(1024L, s.received)
-        assertEquals(1024, s.downBuffered)
+        assertEquals(4096L, s.received)
+        assertEquals(4096, s.downBuffered)
         val copy = ByteArray(4096)
-        assertEquals(1024, h.session.downPeek(1, copy))
-        assertArrayEquals(bytes, copy.copyOf(1024))
+        assertEquals(4096, h.session.downPeek(1, copy))
+        assertArrayEquals(bytes, copy)
         assertEquals(Rx.REJECTED, h.data(1, byteArrayOf(0), T0 + 2))
         h.assertFailed(E_FLOW)
     }
@@ -564,10 +566,10 @@ class PipeSessionStreamTest {
     fun receiveLimitGrowsOnlyWhenTheCreditIsSubmitted() {
         val h = Device()
         h.hello()
-        val s = h.openStream(1, T0)
+        val s = h.openStreamOkOnly(1, T0)
         h.pump(1, pattern(1024, 1), T0 + 1)
         h.session.downConsumed(1, 600)
-        assertTrue(h.session.tick(T0 + 2))
+        assertTrue(h.tick(T0 + 2))
         assertEquals("queued, not yet granted", 1024L, s.receiveLimit)
         assertTrue(h.session.peek(ByteArray(VALUE_MAX)) > 0)
         assertEquals("handed to the stack, not yet accepted", 1024L, s.receiveLimit)
@@ -584,10 +586,10 @@ class PipeSessionStreamTest {
     fun dataBeyondTheSubmittedLimitFailsWhileTheCreditIsStillQueued() {
         val h = Device()
         h.hello()
-        h.openStream(1, T0)
+        h.openStreamOkOnly(1, T0)
         h.pump(1, pattern(1024, 1), T0 + 1)
         h.session.downConsumed(1, 1024)
-        assertTrue(h.session.tick(T0 + 2))
+        assertTrue(h.tick(T0 + 2))
         assertEquals(Rx.REJECTED, h.data(1, byteArrayOf(0), T0 + 3))
         h.assertFailed(E_FLOW)
     }
@@ -665,7 +667,7 @@ class PipeSessionStreamTest {
         assertEquals(1024L, s.sent)
         assertEquals(976, s.upBuffered)
         assertEquals("zero credit: nothing to send", emptyList<String>(), h.texts())
-        assertTrue(h.session.tick(T0 + 50))
+        assertTrue(h.tick(T0 + 50))
         assertEquals(emptyList<String>(), h.texts())
 
         assertEquals(Rx.ACCEPTED, h.control(OP_CREDIT, 1, u32(2024), T0 + 60))
@@ -751,7 +753,7 @@ class PipeSessionStreamTest {
             val early = h.session.tcpRead(1, payload, 0, payload.size)
             val first = h.drain()
             assertEquals("MTU $mtu: OPEN_OK first", "OPEN_OK#1=1024", first[0].text)
-            assertTrue("MTU $mtu: nothing but DATA after it", first.drop(1).all { it.op == OP_DATA })
+            assertTrue("MTU $mtu: nothing but the first CREDIT and DATA after it", first.drop(1).all { it.op == OP_DATA || it.op == OP_CREDIT })
             if (early < payload.size) {
                 assertEquals(payload.size - early, h.session.tcpRead(1, payload, early, payload.size - early))
                 h.drain()
@@ -773,10 +775,10 @@ class PipeSessionStreamTest {
         val s = h.openStream(1, T0)
         h.pump(1, pattern(1024, 3), T0 + 1)
         h.session.downConsumed(1, 511)
-        assertTrue(h.session.tick(T0 + 2))
+        assertTrue(h.tick(T0 + 2))
         assertEquals("511 bytes within 100 ms are not enough", emptyList<String>(), h.texts())
         h.session.downConsumed(1, 1)
-        assertTrue(h.session.tick(T0 + 3))
+        assertTrue(h.tick(T0 + 3))
         assertEquals(listOf("CREDIT#1=${512 + 4096}"), h.texts())
         assertEquals(512L, s.consumed)
         assertEquals(4608L, s.receiveLimit)
@@ -789,18 +791,18 @@ class PipeSessionStreamTest {
         h.openStream(1, T0) // OPEN_OK is the first grant
         h.pump(1, pattern(100, 1), T0 + 10)
         h.session.downConsumed(1, 100)
-        assertTrue(h.session.tick(T0 + 10))
-        assertTrue(h.session.tick(T0 + 99))
+        assertTrue(h.tick(T0 + 10))
+        assertTrue(h.tick(T0 + 99))
         assertEquals(emptyList<String>(), h.texts())
-        assertTrue(h.session.tick(T0 + 100))
+        assertTrue(h.tick(T0 + 100))
         assertEquals(listOf("CREDIT#1=${100 + 4096}"), h.texts())
 
         h.pump(1, pattern(50, 2), T0 + 150)
         h.session.downConsumed(1, 50)
-        assertTrue(h.session.tick(T0 + 150))
-        assertTrue(h.session.tick(T0 + 199))
+        assertTrue(h.tick(T0 + 150))
+        assertTrue(h.tick(T0 + 199))
         assertEquals(emptyList<String>(), h.texts())
-        assertTrue(h.session.tick(T0 + 200))
+        assertTrue(h.tick(T0 + 200))
         assertEquals(listOf("CREDIT#1=${150 + 4096}"), h.texts())
     }
 
@@ -811,7 +813,7 @@ class PipeSessionStreamTest {
         h.hello()
         val s = h.openStream(1, T0)
         var now = T0
-        var last = 1024L
+        var last = 4096L
         var grants = 0
         for (i in 0 until 40) {
             now += 37
@@ -820,7 +822,7 @@ class PipeSessionStreamTest {
             if (n > 0) h.pump(1, pattern(n, i), now)
             assertTrue(s.downBuffered <= 4096)
             h.session.downConsumed(1, minOf(s.downBuffered, 100 + (i * 97) % 600))
-            assertTrue(h.session.tick(now))
+            assertTrue(h.tick(now))
             for (m in h.drain()) {
                 assertEquals(OP_CREDIT, m.op)
                 val limit = le32(m.body, 0)
@@ -842,9 +844,9 @@ class PipeSessionStreamTest {
         val s = h.openStream(1, T0)
         h.pump(1, pattern(1024, 0), T0 + 1)
         h.session.downConsumed(1, 512)
-        assertTrue(h.session.tick(T0 + 2))
+        assertTrue(h.tick(T0 + 2))
         h.session.downConsumed(1, 512)
-        assertTrue(h.session.tick(T0 + 3))
+        assertTrue(h.tick(T0 + 3))
         assertEquals(listOf("CREDIT#1=${1024 + 4096}"), h.texts())
         assertEquals(5120L, s.receiveLimit)
     }
@@ -931,26 +933,26 @@ class PipeSessionStreamTest {
         val payload = pattern(2000, 9)
         assertEquals(2000, h.session.tcpRead(1, payload, 0, payload.size))
         h.session.tcpEof(1)
-        assertTrue(h.session.tick(T0 + 1))
+        assertTrue(h.tick(T0 + 1))
         val first = h.drain()
         assertTrue(first.all { it.op == OP_DATA })
         assertEquals(1024, first.sumOf { it.body.size })
-        assertTrue(h.session.tick(T0 + 2))
+        assertTrue(h.tick(T0 + 2))
         assertEquals("no FIN while read bytes are unsent", emptyList<String>(), h.texts())
 
         assertEquals(Rx.ACCEPTED, h.control(OP_CREDIT, 1, u32(2048), T0 + 3))
-        assertTrue(h.session.tick(T0 + 3))
+        assertTrue(h.tick(T0 + 3))
         val second = h.drain()
         assertTrue(second.all { it.op == OP_DATA })
         assertEquals(976, second.sumOf { it.body.size })
-        assertTrue(h.session.tick(T0 + 4))
+        assertTrue(h.tick(T0 + 4))
         assertEquals(listOf("FIN#1=2000"), h.texts())
         assertEquals(2000L, s.sent)
 
-        assertTrue(h.session.tick(T0 + 5))
-        assertTrue(h.session.tick(T0 + 300))
+        assertTrue(h.tick(T0 + 5))
+        assertTrue(h.tick(T0 + 300))
         h.session.tcpRead(1, payload, 0, 10)
-        assertTrue(h.session.tick(T0 + 301))
+        assertTrue(h.tick(T0 + 301))
         assertEquals("one FIN, and nothing after it", emptyList<String>(), h.texts())
         val wire = h.history.filter { it.id == 1 && it.op != OP_OPEN_OK }.map { it.op }
         assertEquals(OP_FIN, wire.last())
@@ -968,7 +970,7 @@ class PipeSessionStreamTest {
         h.hello()
         h.openStream(1, T0)
         h.session.tcpEof(1)
-        assertTrue(h.session.tick(T0 + 1))
+        assertTrue(h.tick(T0 + 1))
         assertEquals(listOf("FIN#1=0"), h.texts())
     }
 
@@ -1024,7 +1026,7 @@ class PipeSessionStreamTest {
             h.pump(2, pattern(600, 2), T0 + 1)
             h.session.downConsumed(1, 600)
             h.session.downConsumed(2, 600)
-            assertTrue(h.session.tick(T0 + 2))
+            assertTrue(h.tick(T0 + 2))
             assertEquals(Rx.ACCEPTED, h.control(OP_CLOSE, 1, u16(1), T0 + 3))
             assertEquals("CREDIT#1 purged", listOf("CLOSE_ACK#1", "CREDIT#2=4696"), h.texts().sorted())
         }
@@ -1035,7 +1037,7 @@ class PipeSessionStreamTest {
             h.openStream(2, T0)
             h.session.tcpEof(1)
             h.session.tcpEof(2)
-            assertTrue(h.session.tick(T0 + 1))
+            assertTrue(h.tick(T0 + 1))
             assertEquals(Rx.ACCEPTED, h.control(OP_CLOSE, 1, u16(1), T0 + 2))
             assertEquals("FIN#1 purged", listOf("CLOSE_ACK#1", "FIN#2=0"), h.texts().sorted())
         }
@@ -1043,7 +1045,7 @@ class PipeSessionStreamTest {
 
     /** Firmware sends reason 1 for every finished request (report-firmware F/H3); reason > 1 is invalid (CORE:250). */
     @Test
-    fun closeReasonsZeroAndOneAreNormalButTwoFailsTheSession() {
+    fun closeReasonsZeroAndOneAreNormalAndAnUnknownOneClosesWithAnError() {
         for (reason in 0..1) {
             val h = Device()
             h.hello()
@@ -1053,11 +1055,15 @@ class PipeSessionStreamTest {
             assertEquals(PipeSession.State.READY, h.session.state)
             assertNull("reason $reason is not an error", h.session.error)
         }
+        // Firmware 1.0: a reason the phone does not know (relay > 1) is accepted, CLOSE_ACKed and
+        // ends the stream; the session goes on.
         val h = Device()
         h.hello()
         h.openStream(1, T0)
-        assertEquals(Rx.REJECTED, h.control(OP_CLOSE, 1, u16(2), T0 + 1))
-        h.assertFailed(E_PROTOCOL)
+        assertEquals(Rx.ACCEPTED, h.control(OP_CLOSE, 1, u16(2), T0 + 1))
+        assertEquals(listOf("CLOSE_ACK#1"), h.texts())
+        assertNull(h.session.find(1))
+        assertEquals(PipeSession.State.READY, h.session.state)
     }
 
     /** Handoff: "CLOSE_ACK is legal only in closing state"; the phone never sends CLOSE, so it is never closing. */
@@ -1109,7 +1115,7 @@ class PipeSessionStreamTest {
         assertEquals(300, s2.upBuffered)
         assertEquals(0L, s2.sent)
         assertEquals(1024L, s2.peerLimit)
-        assertEquals(1024L, s2.receiveLimit)
+        assertEquals(4096L, s2.receiveLimit)
         val copy = ByteArray(4096)
         assertEquals(200, h.session.downPeek(2, copy))
         assertArrayEquals(down2, copy.copyOf(200))
@@ -1137,7 +1143,8 @@ class PipeSessionStreamTest {
         val out = h.drain()
         assertEquals(listOf("RESET#1=$E_TCP", "DATA#2[100]"), out.map { it.text })
         val reset = h.frames[h.frames.size - 2]
-        assertEquals("RESET frame", "0125010003000000020003000b00", hex(reset))
+        // Sequence 5: HELLO_ACK, OPEN_OK and CREDIT for stream 1, the same for stream 2 (0..4).
+        assertEquals("RESET frame", "0125010005000000020003000b00", hex(reset))
         assertNull(h.session.find(1))
         assertEquals(StreamState.OPEN, s2.state)
         assertEquals(100L, s2.sent)
@@ -1168,21 +1175,21 @@ class PipeSessionStreamTest {
         val h = Device()
         h.hello()
         h.openStream(1, T0) // last inbound frame at T0
-        assertTrue(h.session.tick(T0 + 4_999))
+        assertTrue(h.tick(T0 + 4_999))
         assertEquals(emptyList<String>(), h.texts())
-        assertTrue(h.session.tick(T0 + 5_000))
+        assertTrue(h.tick(T0 + 5_000))
         val ping = h.drain()
         assertEquals(1, ping.size)
         assertEquals(OP_PING, ping[0].op)
         assertEquals(0, ping[0].id)
         assertEquals(4, ping[0].body.size)
-        assertTrue(h.session.tick(T0 + 7_000))
+        assertTrue(h.tick(T0 + 7_000))
         assertEquals("one outstanding PING", emptyList<String>(), h.texts())
 
         assertEquals(Rx.ACCEPTED, h.control(OP_PONG, 0, ping[0].body, T0 + 7_000))
-        assertTrue(h.session.tick(T0 + 11_999))
+        assertTrue(h.tick(T0 + 11_999))
         assertEquals(emptyList<String>(), h.texts())
-        assertTrue(h.session.tick(T0 + 12_000))
+        assertTrue(h.tick(T0 + 12_000))
         assertEquals(listOf(OP_PING), h.drain().map { it.op })
     }
 
@@ -1192,11 +1199,11 @@ class PipeSessionStreamTest {
         val h = Device()
         h.hello()
         h.openStream(1, T0)
-        assertTrue(h.session.tick(T0 + 5_000))
+        assertTrue(h.tick(T0 + 5_000))
         assertEquals(listOf(OP_PING), h.drain().map { it.op })
-        assertTrue(h.session.tick(T0 + 9_999))
+        assertTrue(h.tick(T0 + 9_999))
         assertEquals(PipeSession.State.READY, h.session.state)
-        assertFalse(h.session.tick(T0 + 10_000))
+        assertFalse(h.tick(T0 + 10_000))
         h.assertFailed(E_DEADLINE)
     }
 
@@ -1205,34 +1212,51 @@ class PipeSessionStreamTest {
     fun noPingIsSentWithoutLiveStreams() {
         val h = Device()
         h.hello()
-        assertTrue(h.session.tick(T0 + 5_000))
-        assertTrue(h.session.tick(T0 + 60_000))
+        assertTrue(h.tick(T0 + 5_000))
+        assertTrue(h.tick(T0 + 60_000))
         assertEquals(emptyList<String>(), h.texts())
 
         h.openStream(1, T0 + 60_001)
         assertEquals(Rx.ACCEPTED, h.control(OP_CLOSE, 1, u16(1), T0 + 60_002))
         assertEquals(listOf("CLOSE_ACK#1"), h.texts())
-        assertTrue(h.session.tick(T0 + 70_000))
-        assertTrue(h.session.tick(T0 + 120_000))
+        assertTrue(h.tick(T0 + 70_000))
+        assertTrue(h.tick(T0 + 120_000))
         assertEquals(emptyList<String>(), h.texts())
         assertEquals(PipeSession.State.READY, h.session.state)
     }
 
     // ---- Bounded queues and buffers ----------------------------------------------------------
 
-    /** Handoff: "Reserve eight control-message descriptors ... On control queue overflow fail the session; do not silently drop." */
+    /**
+     * Twelve control-message descriptors (3 slots × 3 + PING, PONG, LINK_STATE; X2 control_queue_12):
+     * twelve CLOSE_ACKs for a retired ID fit, a thirteenth fails the session with NO_RESOURCES
+     * rather than dropping anything. PONG is a snapshot: unsent PONGs coalesce into the newest.
+     */
     @Test
     fun controlQueueOverflowFailsTheSessionWithNoResources() {
         run {
             val h = Device()
             h.hello()
-            for (cookie in 1L..8L) assertEquals(Rx.ACCEPTED, h.control(OP_PING, 0, u32(cookie), T0 + cookie))
-            assertEquals("all eight queued replies are delivered", (1..8).map { "PONG#0=$it" }, h.texts())
+            for (cookie in 1L..20L) assertEquals(Rx.ACCEPTED, h.control(OP_PING, 0, u32(cookie), T0 + cookie))
+            assertEquals("one PONG with the newest cookie", listOf("PONG#0=20"), h.texts())
+        }
+        run {
+            val h = Device()
+            h.hello()
+            h.verdict = { PipeError.CONNECT_FAILED }
+            assertEquals(Rx.ACCEPTED, h.open(1, T0))
+            assertEquals(listOf("OPEN_ERR#1=7"), h.texts())
+            for (k in 1..13) assertEquals(Rx.ACCEPTED, h.control(OP_CLOSE, 1, u16(0), T0 + k))
+            assertEquals(13, h.session.queuedControl)
+            assertEquals((1..13).map { "CLOSE_ACK#1" }, h.texts())
         }
         val h = Device()
         h.hello()
-        for (cookie in 1L..8L) assertEquals(Rx.ACCEPTED, h.control(OP_PING, 0, u32(cookie), T0 + cookie))
-        assertNotEquals(Rx.ACCEPTED, h.control(OP_PING, 0, u32(9), T0 + 9))
+        h.verdict = { PipeError.CONNECT_FAILED }
+        assertEquals(Rx.ACCEPTED, h.open(1, T0))
+        h.texts()
+        for (k in 1..13) assertEquals(Rx.ACCEPTED, h.control(OP_CLOSE, 1, u16(0), T0 + k))
+        assertNotEquals(Rx.ACCEPTED, h.control(OP_CLOSE, 1, u16(0), T0 + 14))
         h.assertFailed(E_RESOURCES)
     }
 
@@ -1264,10 +1288,10 @@ class PipeSessionStreamTest {
             val h = Device()
             h.hello()
             val s = h.openStream(1, T0)
-            h.pump(1, pattern(1024, 1), T0 + 1)
-            assertTrue(h.session.tick(T0 + 500))
+            h.pump(1, pattern(4096, 1), T0 + 1)
+            assertTrue(h.tick(T0 + 500))
             assertEquals("no credit without consumption", emptyList<String>(), h.texts())
-            assertEquals(1024L, s.receiveLimit)
+            assertEquals(4096L, s.receiveLimit)
             assertEquals(Rx.REJECTED, h.data(1, byteArrayOf(1), T0 + 501))
             h.assertFailed(E_FLOW)
         }
@@ -1276,7 +1300,7 @@ class PipeSessionStreamTest {
         val s = h.openStream(1, T0)
         h.pump(1, pattern(1024, 1), T0 + 1)
         h.session.downConsumed(1, 1024)
-        assertTrue(h.session.tick(T0 + 2))
+        assertTrue(h.tick(T0 + 2))
         assertEquals(listOf("CREDIT#1=5120"), h.texts())
         h.pump(1, pattern(4096, 2), T0 + 3)
         assertEquals(4096, s.downBuffered)
@@ -1321,7 +1345,7 @@ class PipeSessionStreamTest {
         assertFalse(h.session.connected(2, T0 + 4))
         assertEquals(0, h.session.upSpace(1))
         assertEquals(0, h.session.downPeek(1, ByteArray(4096)))
-        assertFalse(h.session.tick(T0 + 5))
+        assertFalse(h.tick(T0 + 5))
         assertNotEquals(Rx.ACCEPTED, h.data(1, byteArrayOf(1), T0 + 6))
         assertEquals(0, h.session.peek(ByteArray(VALUE_MAX)))
 
@@ -1411,7 +1435,17 @@ class PipeSessionStreamTest {
             return f
         }
 
+        /** The latest time the device used: the phone's send opportunities (peek) run on it. */
+        var clock = t0
+
+        /** [PipeSession.tick] at [now], which also moves [clock]. */
+        fun tick(now: Long): Boolean {
+            clock = maxOf(clock, now)
+            return session.tick(now)
+        }
+
         fun push(f: ByteArray, now: Long): Rx {
+            clock = maxOf(clock, now)
             val r = session.receive(f, f.size, now)
             devSeq++
             return r
@@ -1458,12 +1492,13 @@ class PipeSessionStreamTest {
             val ack = acks[0]
             assertEquals(OP_HELLO_ACK, ack.op)
             assertEquals(0, ack.id)
-            assertEquals(20, ack.body.size)
+            assertEquals(24, ack.body.size)
             assertArrayEquals(NONCE, ack.body.copyOfRange(0, 8))
             assertTrue(ack.body.copyOfRange(8, 16).any { it != 0.toByte() })
-            assertEquals(2, ack.body[16].toInt())
-            assertEquals(0, ack.body[17].toInt())
+            assertEquals(3, ack.body[16].toInt())
+            assertEquals("RELAY_ON, no console", 1, ack.body[17].toInt())
             assertEquals(chosen, le16(ack.body, 18))
+            assertEquals("caps: relay (no console sink)", 1L, u32(ack.body, 20))
             devValue = chosen
             assertEquals(PipeSession.State.READY, session.state)
         }
@@ -1471,11 +1506,28 @@ class PipeSessionStreamTest {
         fun open(id: Int, now: Long, type: Int = TYPE_V4, host: ByteArray = V4, port: Int = 443, limit: Long = 1024): Rx =
             control(OP_OPEN, id, openBody(type, host, port, limit), now)
 
-        /** OPEN, the single connect succeeding, and OPEN_OK submitted: DATA may flow both ways. */
+        /**
+         * OPEN, the single connect succeeding, and OPEN_OK submitted: DATA may flow both ways. The
+         * first CREDIT (consumed 0 + 4096, more than 512 past the OPEN_OK's 1024) follows at once.
+         */
         fun openStream(id: Int, now: Long): PipeSession.Stream {
             assertEquals(Rx.ACCEPTED, open(id, now))
             assertTrue(session.connected(id, now))
-            assertEquals(listOf("OPEN_OK#$id=1024"), texts())
+            assertEquals(listOf("OPEN_OK#$id=1024", "CREDIT#$id=4096"), texts())
+            return stream(id)
+        }
+
+        /**
+         * OPEN and the connect, with only the OPEN_OK submitted: the first CREDIT is decided at that
+         * send opportunity but still queued, so the device's allowance is the OPEN_OK's 1024.
+         */
+        fun openStreamOkOnly(id: Int, now: Long): PipeSession.Stream {
+            assertEquals(Rx.ACCEPTED, open(id, now))
+            assertTrue(session.connected(id, now))
+            val ok = step()!!
+            assertEquals(listOf(OP_OPEN_OK, id), listOf(ok[1].toInt() and 0xff, le16(ok, 2)))
+            assertEquals(1, session.queuedControl)
+            assertEquals(1024L, stream(id).receiveLimit)
             return stream(id)
         }
 
@@ -1486,7 +1538,7 @@ class PipeSessionStreamTest {
 
         private fun stepMsg(): Pair<ByteArray, Msg?>? {
             val buf = ByteArray(VALUE_MAX)
-            val size = session.peek(buf)
+            val size = session.peek(buf, clock)
             if (size == 0) return null
             val f = buf.copyOf(size)
             assertTrue("frame of $size bytes within value $phoneCap", size in HDR..phoneCap)
@@ -1495,9 +1547,9 @@ class PipeSessionStreamTest {
             assertEquals("length field", size - HDR, le16(f, 8))
             assertEquals("phone TX sequence", phoneSeq, le32(f, 4))
             val again = ByteArray(VALUE_MAX)
-            assertEquals("peek repeats the pending frame", size, session.peek(again))
+            assertEquals("peek repeats the pending frame", size, session.peek(again, clock))
             assertArrayEquals(f, again.copyOf(size))
-            assertTrue(session.accept())
+            assertTrue(session.accept(clock))
             phoneSeq++
             frames += f
             val op = f[1].toInt() and 0xff
@@ -1600,6 +1652,7 @@ class PipeSessionStreamTest {
         const val OP_RESET = 0x25
         const val OP_PING = 0x30
         const val OP_PONG = 0x31
+        const val OP_LINK_STATE = 0x32
 
         // Errors: handoff "Errors are fixed numeric values"; CORE:18-20.
         const val E_PROTOCOL = 1
@@ -1636,6 +1689,7 @@ class PipeSessionStreamTest {
             OP_HELLO to "HELLO", OP_HELLO_ACK to "HELLO_ACK", OP_OPEN to "OPEN", OP_OPEN_OK to "OPEN_OK",
             OP_OPEN_ERR to "OPEN_ERR", OP_DATA to "DATA", OP_CREDIT to "CREDIT", OP_FIN to "FIN",
             OP_CLOSE to "CLOSE", OP_CLOSE_ACK to "CLOSE_ACK", OP_RESET to "RESET", OP_PING to "PING", OP_PONG to "PONG",
+            OP_LINK_STATE to "LINK_STATE",
         )
 
         fun opName(op: Int): String = OP_NAMES[op] ?: "OP_%02x".format(op)
@@ -1664,8 +1718,8 @@ class PipeSessionStreamTest {
 
         fun u32(v: Long): ByteArray = ByteArray(4).also { put32(it, 0, v) }
 
-        /** `nonce:u64, max_streams:u8=2, reserved:u8=0, max_value:u16`. */
-        fun helloBody(maxValue: Int): ByteArray = NONCE + byteArrayOf(2, 0) + u16(maxValue)
+        /** `nonce:u64, max_streams:u8=3, p4_flags:u8=0, max_value:u16, caps:u32=3`. */
+        fun helloBody(maxValue: Int): ByteArray = NONCE + byteArrayOf(3, 0) + u16(maxValue) + u32(3)
 
         /** `receive_limit:u32, port:u16, address_type:u8, host_length:u8, host[host_length]`. */
         fun openBody(type: Int, host: ByteArray, port: Int, limit: Long = 1024): ByteArray {

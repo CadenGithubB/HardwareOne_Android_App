@@ -41,7 +41,7 @@ fun actionsFor(e: SensorEntry): List<SensorAction> = when (e.id) {
     "fmradio" -> listOf(
         SensorAction.Slider("Tune (MHz)", "fmradiotune", 87f, 108f, isInt = false, current = e.numbers["frequency"]?.toFloat()),
         SensorAction.Slider("Volume", "fmradiovolume", 0f, 15f, isInt = true, current = e.numbers["volume"]?.toFloat()),
-        SensorAction.Toggle("Mute", "fmradiomute", "fmradiounmute", e.flags["muted"]),
+        SensorAction.Toggle("Mute", "fmradiomute on", "fmradiomute off", e.flags["muted"]),
         SensorAction.Button("Seek ◀", "fmradioseek down"),
         SensorAction.Button("Seek ▶", "fmradioseek up"),
     )
@@ -55,8 +55,9 @@ fun actionsFor(e: SensorEntry): List<SensorAction> = when (e.id) {
     )
     "rtc" -> listOf(
         SensorAction.Button("Read", "rtcread"),
-        SensorAction.Button("Sync → RTC", "rtcsync to"),
-        SensorAction.Button("Sync ← RTC", "rtcsync from"),
+        // `rtcsync to` copies RTC → system clock; `rtcsync from` copies system clock → RTC.
+        SensorAction.Button("RTC → system clock", "rtcsync to"),
+        SensorAction.Button("System clock → RTC", "rtcsync from"),
     )
     "presence" -> listOf(SensorAction.Button("Read status", "presencestatus"))
     "gps" -> listOf(SensorAction.Button("Start track log", "gpslog"))

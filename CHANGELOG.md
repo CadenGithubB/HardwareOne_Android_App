@@ -4,6 +4,195 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com) and this project uses
 [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+The app now works with HardwareOne firmware 1.0 only, and can run its console over the phone link.
+
+**Not yet tested on hardware.** Everything below was written against the firmware 1.0 source and
+its documentation. The phone link code replays the firmware's own test vectors in unit tests, but
+no part of this release has run against a device yet.
+
+### Upgrade notes
+- **Requires firmware 1.0.** This version does not work with firmware 0.99.x, and firmware 1.0
+  does not work with 2.7.1 or earlier: the phone link's inner session and many command names
+  changed. Keep 2.7.1 for a device that stays on 0.99.x. Update the app and the firmware together.
+- **Firmware 1.0 is a full-erase install.** User accounts, the Bluetooth secret (`blesecret`), the
+  phone link secret, ESP-NOW pairings and saved settings are gone after the upgrade. Create the
+  accounts again, then set up the phone link and pair the app again. Until then the app's stored
+  phone link secret, Secure Channel passphrase and saved login are stale: enter them again.
+- **New phone link pairing.** On the device, sign in as a super admin on its serial console or
+  OLED and run `phone pair new`. It shows a 16-symbol code once and keeps pairing open for
+  3 minutes; type the code on the app's BLE relay pipe page. A code gives both the relay and the
+  app console; the console also needs `bleconsole on` on the device. A passphrase set with
+  `phone secret <passphrase>` still works, but carries the relay only; then run `openphone` and
+  `phone pair` on the device while the phone is advertising.
+- **ESP-NOW:** every device in a mesh must run firmware 1.0 (the mesh format changed), and they
+  must be paired again after the erase.
+- **The direct connection needs `openconsole` on the device.** Firmware 1.0 offers the scannable
+  console only in its console server role, which `openconsole` starts (it closes the glasses, ring
+  and phone link). A device in normal use offers its console over the phone link instead.
+- Saved automations that call a renamed command (see Changed) fail on the device until edited.
+- **Needs the firmware with request ids, the new console Bluetooth ids, the versioned Secure
+  Channel and the versioned phone link channel** (console service `b7e10100-…`, HELLO version
+  byte 1 on both the console's Secure Channel and the phone link's HW1-PIPE-v1, `reply_lost`).
+  Against an earlier 1.0 snapshot the app finds no device (other service id), and both handshakes
+  are refused as another version; there is no fallback.
+- **Update packages** must carry `signature.keyId` and the data-schema range of the current
+  `tools/ota/make_manifest.py`; older `.hw1ota` files are refused by the app and the device.
+
+### Added
+- **Console over the phone link.** When the phone link is up and the device offers its console,
+  the Devices page shows **HardwareOne (via phone link)**: tap it to run the console, every device
+  page and OTA over the link, with no direct connection and no Secure Channel passphrase (the link
+  is already encrypted). The link page has **Open the console when the phone link is up** (on by
+  default); **DETACH CONSOLE** on the Devices page lets the console go while the link and relay
+  stay up. A direct connection and the link console are never active at the same time. The widget's
+  tap reconnects over the link when it offers the console.
+- **Relay switch.** The link page has a **Relay** switch separate from Start/Stop. With it off the
+  link (and the console) stays up and HardwareOne stops routing through the phone; its status reads
+  "relay off in the app". The relay destination is now optional: the link starts with a secret
+  alone, and the relay stays off until a destination is approved.
+- **Pairing code entry.** The secret field accepts the device's 16-symbol code in any spelling
+  (dashes, spaces and case do not matter; I and L read as 1, O as 0), checks its check symbol as
+  you type and says when a code has a typo. The page shows whether a pairing code or a passphrase
+  is stored, never the value. It also shows the console's state and explains why the device does
+  not offer it (passphrase, or `bleconsole` off).
+- **Request ids and verdicts.** Every command the app sends — page reads, checked commands, lines
+  typed in the console, login, OTA checkpoints, commands forwarded to ESP-NOW peers — goes out as
+  `@<id> <command>` and is answered by exactly one `@<id> ok|err <code> <len>` reply (with
+  `@<id> out …` messages for what it printed), on both links. A reply reaches the request that
+  asked for it and nothing else; every request has a timeout. The device's verdict and code
+  replace reading the reply text: `denied` raises the role notice, `unknown_command` greys out the
+  verb, `auth_required` signs out, `busy` (the command did not run) is retried once,
+  `bad_request` (a usage error) shows its reason, `reply_lost` (the command ran but its reply could
+  not be delivered) is never retried and is shown as "the command ran but its reply was lost",
+  `auth_failed` / `locked_out` feed the login dialog, and any other login refusal (the account
+  store could not be read, the connection changed during the login) is shown with the device's
+  own reason, never as a wrong password. The console shows the same output as before, without the
+  header; a printed line the device split across two plaintext notifications is shown whole.
+- **Reply format check.** After sign-in the app reads `versions json` once; when the device's
+  `console_reply_format` is not the one the app reads (1), it says to update the app or the
+  firmware.
+- **Device refusals are shown with their reason.** A failed command's reply body carries the
+  device's reason (`Error: …`, `Usage: …`, `Unknown command: …`). The app ends the wait at once and
+  shows it on the page, instead of waiting out a timeout and showing "No response".
+- **Admin and super-admin notices.** A command refused for the signed-in account's role raises a
+  banner ("Needs an admin", "Needs a super admin", "View-only account"). The status line shows
+  "(admin)" after an admin's name.
+- **Login lockout and session expiry.** A wrong password, the device's login lockout (with its
+  countdown; LOG IN and auto-login wait until it ends) and the device's idle session expiry are
+  each shown in the login dialog, which reopens after an expiry.
+- **ESP-NOW:** **Revoke device** (unpair and refuse it until `espnowunrevoke`); a **Start ESP-NOW**
+  button when it is stopped, and a hint when no device name is set; **Make role automatic** and the
+  bond's agreement, role source and forwarding state on the Bond page, now labelled experimental.
+- Device settings: names for the modules firmware 1.0 added (radio companion, clock, LED matrix,
+  G2 glasses, speech to text, quick note and others).
+
+### Changed
+- **Renamed device commands** the app now sends: `ring health json` (was `healthstatus json`),
+  `automation run` / `automation trigger` (were `automationrun` / `automationtrigger`),
+  `fmradiomute off` (was `fmradiounmute`), `devicename` (was `espnowsetname`; 1–31 letters,
+  digits and `-`, and it is also the Bluetooth name and Wi-Fi hostname), `espnowunpair` /
+  `espnowrevoke` (replace `espnowforget`), and `notifyusermute set <kind> on` (the old form
+  replaced the whole mute list). Help text names the firmware's `phone …` and `relay status`
+  commands instead of the removed `phonepipesecret` / `phonepipe …`.
+- **Settings panels send the right command.** Each row of a sensor or device settings panel is
+  set with its own `cmd` from `controls json`, not its JSON key, which named a different command
+  or none for many settings (whole modules failed to save, and the LLM temperature ran the
+  chip-temperature command). A row without a command is shown read-only. Decimal values are
+  always sent with a dot, whatever the phone's language.
+- **ESP-NOW peers have three states** (online / connecting / offline). Remote commands are
+  forwarded exactly as typed (the app no longer appends `json`, which firmware 1.0 peers reject)
+  and end in one result row: the output, or Busy, Refused, No answer or No result; a result that
+  arrives after that is shown as late. Sent messages show "busy, send again" and "refused" instead
+  of "sending…" forever, and a refused send says why. Peer file fetches complete on the device's
+  own result and refuse a file over the transfer limit up front. Metadata edits show the peer's
+  reply. A non-admin account is told that messages and remote results need an admin, instead of
+  an empty chat. **Unpair** now asks first, needs a super admin and is the full teardown (it also
+  ends a bond with that device). The per-device badge now reads "Encryption: on/off".
+- **"Enabled" now reads "Start at boot"** where firmware 1.0 changed its meaning (ESP-NOW and MQTT
+  on the Status page, ESP-NOW mode). Running state is shown separately; the Automations switch is
+  "Scheduler running".
+- Start/stop/open/close commands (camera, microphone, GPS, LLM, health logging, bond) treat the
+  device's "already running" / "not running" answer as done.
+- LLM chat reads the firmware's model list (`llmmodels json` schema 2), loads a model by its id
+  and greys out unavailable ones.
+- R1 Health finds the newest health log on the device instead of assuming one path, and explains
+  when a log is sealed by capture encryption and cannot be read over Bluetooth.
+- Live GPS tracking uses the device's own `gpstrack live start|stop`.
+- The RTC buttons are labelled by direction ("RTC → system clock", "System clock → RTC"); the old
+  labels were reversed.
+- The Status page shows flash storage as "unavailable" when the device has no reading, instead of
+  0 KB.
+- An empty scan explains `openconsole` and the phone link route, and the connection card says
+  whether the console is direct or on the phone link.
+- `login` quotes a user name or password that contains a space, and commands are capped at the
+  device's 511 bytes, the `@<id> ` request prefix included (on the direct secure link also at
+  one frame, MTU − 28).
+- **Console Bluetooth ids.** The direct console's service and characteristics moved to
+  HardwareOne's private base: service `b7e10100-6f7d-4b2e-a8c4-3d9f5021c6a0`, request
+  `b7e10101-…`, response `b7e10102-…`, status `b7e10103-…`. The app scans for the new service.
+- **Secure Channel version byte.** HELLO and HELLO_ACK carry the channel version (1); a device of
+  another version answers REJECT 0x04, shown as "the app and firmware speak different console
+  channel versions; update" instead of a wrong passphrase. A longer REJECT or HELLO_ACK is read by
+  its known bytes; an unknown REJECT reason is a generic failure, and REJECT 0x03 (renewed session)
+  says to connect again.
+- **Phone link channel version byte.** The phone link's outer channel (HW1-PIPE-v1) HELLO and
+  HELLO_ACK carry a version byte (1; 50 bytes, a minimum). HardwareOne refuses another version
+  with REJECT `05 04 <version>` before any key or pairing check; the app shows "The app and
+  HardwareOne speak different phone link channel versions: update the app or the firmware", never
+  a failed pairing, and starts no authentication cooldown. A HELLO_ACK of another version (or one
+  too short to carry it) is read the same way. Diagnostics name the end reasons as the device
+  does (`protocol`, `version`, `paused`, …).
+- **The plaintext "Secure channel required" refusal** is now the framed answer to its own request
+  (`err secure_channel_required`); the app no longer applies the unframed line to every request
+  in flight.
+- **`fileread … bin` bodies** (map downloads, media) travel with their own request: a Secure
+  Channel binary message or a BLOB chain starting `@<id> out <len>`, before the `fileread` reply.
+  The phone link console no longer pairs a BLOB with the TEXT after it.
+- **Update packages (`.hw1ota`):** the manifest's signature names its key (`keyId`, the first 16
+  hex digits of SHA-256 over the public key), which must be the bundled key's; unknown envelope
+  keys are ignored. The signed payload's data schema is now a range (`minDataSchema`..
+  `maxDataSchema`, checked well formed here and against the device's stored-data schema by the
+  device), `minReaderVersion` above 1 is refused as "needs a newer app", and the reserved bytes
+  are ignored. The OTA page shows the signing key id and the schema range.
+
+### Fixed
+- A device that lacks a command is recognised from its `unknown_command` reply to that very
+  command (a forwarded command whose peer lacks a verb no longer marks a local tool unavailable),
+  so the tool is marked unavailable instead of being asked again.
+- Peer file fetches no longer always end in "timed out" (the fetch was sent without `json` but its
+  reply read as JSON), and the waypoint list is read again (its header carries the firmware's
+  `OK: ` stamp).
+
+### Removed
+- The reply-attribution heuristics the request ids made unnecessary: serialising every request
+  for attribution by order, the failure-line grace timer, counting typed commands ahead of a
+  capture, claiming a capture's reply by a leading `{`, and the raw-body/header pairing of
+  `fileread … bin`.
+- **Setting the OTA recovery password from the app.** Firmware 1.0 refuses `otapin` over
+  Bluetooth; set it on the device's USB serial console. The OTA page says so when it is missing.
+- Reading the reply text to tell a lost reply from a `busy` one: the device now says
+  `reply_lost`.
+- **"Forget crypto identity"** on the ESP-NOW device page (`espnowforget` no longer exists; Unpair
+  now removes the identity), and the unused plain `espnowpair` path.
+- Support for firmware 0.99.x and the previous phone link session (two streams, no flags), with
+  its test fixtures. A device still on the old session is refused, and a device on a newer one is
+  told the app is too old.
+
+### Security
+- **Debug logging no longer records ESP-NOW peer credentials.** The capture debug log wrote the
+  first 40 characters of every captured command to the system log, which for `espnowremote` and
+  `espnowfetch` included the peer's user name and password. Those commands (and `login`) are now
+  logged by their verb only.
+- Signed-in state follows the framed result of the app's own `login` / `logout` (and
+  `auth_required`), plus the device's unsolicited `[ble] Session expired` line matched at the start
+  of a line. Printed output, the console mirror and cards never move it.
+- Lines typed in the console are debug-logged by their verb only (they can carry a passphrase or
+  a Wi-Fi key).
+- The phone link page never shows the stored secret, only its kind, and the link's console is
+  confidential to the device without a Secure Channel passphrase.
+
 ## [2.7.1] — 2026-10-17
 
 Code cleanup: the Home AI bridge is removed, now that the BLE relay pipe does its job.

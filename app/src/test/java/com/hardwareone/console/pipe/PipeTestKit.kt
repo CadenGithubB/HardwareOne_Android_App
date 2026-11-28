@@ -22,7 +22,7 @@ import java.io.ByteArrayOutputStream
  *    `open(id)` reach READY / an open stream through the public API and record every target the
  *    session asked `admit` about.
  *  - [specValue] / [specFrame]: V and P for an ATT MTU, written from the contract, not PipeWire.
- *  - [vector] / [vectorInt]: one value of the firmware's `phone_secure_channel_v1_vectors.json` fixture.
+ *  - [vector] / [vectorInt]: one value of the firmware's `phone_secure_channel_v1_pipe_v2_vectors.json` fixture.
  *  - [Device]: frames device (P4) → phone messages like the firmware, with its own sequence.
  *  - [drain] / [assertDrains]: peek + accept everything the phone has ready, decoded as [WireFrame].
  *  - [messagesOf]: joins phone frames into [WireMessage]s, checking FIRST/LAST structure.
@@ -45,7 +45,28 @@ object Op {
     const val RESET = 0x25
     const val PING = 0x30
     const val PONG = 0x31
+    const val LINK_STATE = 0x32
+    const val UNSUPPORTED = 0x33
 }
+
+/** OPEN address type 4: the console (port 1, no host). */
+const val ADDR_LOCAL = 4
+
+/** The console's OPEN body as the P4 writes it: limit 4096, port 1, type 4, no host. */
+fun consoleOpenBody(port: Int = 1, receiveLimit: Long = 4096): ByteArray = openBody(ADDR_LOCAL, ByteArray(0), port, receiveLimit)
+
+/**
+ * The time [peek]/[accept] without an explicit `now` use: the session's send-opportunity rules
+ * (CREDIT coalescing, the relay PING) and the CLOSE_ACK deadline run on it. Tests that care pass
+ * `now` explicitly.
+ */
+var testNow: Long = 1
+
+/** [PipeSession.peek] at [testNow]. */
+fun PipeSession.peek(out: ByteArray): Int = peek(out, testNow)
+
+/** [PipeSession.accept] at [testNow]. */
+fun PipeSession.accept(): Boolean = accept(testNow)
 
 /** Header flag bits: FIRST=0x01, LAST=0x02; a one-frame control message carries both. */
 const val F_FIRST = 0x01
@@ -77,13 +98,13 @@ fun specValue(mtu: Int): Int = if (mtu < 23) 0 else minOf(mtu - 3, 512)
 fun specFrame(mtu: Int): Int = if (mtu < 64) 0 else specValue(mtu) - 25
 
 private val secureVectors: JSONObject by lazy {
-    val stream = PipeSession::class.java.getResourceAsStream("/pipe/phone_secure_channel_v1_vectors.json")
-        ?: throw AssertionError("missing test resource /pipe/phone_secure_channel_v1_vectors.json")
+    val stream = PipeSession::class.java.getResourceAsStream("/pipe/phone_secure_channel_v1_pipe_v2_vectors.json")
+        ?: throw AssertionError("missing test resource /pipe/phone_secure_channel_v1_pipe_v2_vectors.json")
     stream.use { JSONObject(String(it.readBytes(), Charsets.UTF_8)) }
 }
 
 /**
- * The bytes of one `*_hex` entry of the firmware fixture `phone_secure_channel_v1_vectors.json`
+ * The bytes of one `*_hex` entry of the firmware fixture `phone_secure_channel_v1_pipe_v2_vectors.json`
  * (copied verbatim from hardwareone-idf `tools/ble_secure/fixtures/`).
  */
 fun vector(name: String): ByteArray = hex(secureVectors.getString(name))
@@ -115,9 +136,12 @@ fun u16(b: ByteArray, o: Int): Int = (b[o].toInt() and 0xff) or ((b[o + 1].toInt
 
 fun u32(b: ByteArray, o: Int): Long = u16(b, o).toLong() or (u16(b, o + 2).toLong() shl 16)
 
-/** HELLO body: `nonce:u64, max_streams:u8, reserved:u8, max_value:u16`. */
-fun helloBody(maxValue: Int, nonce: ByteArray = P4_NONCE, maxStreams: Int = 2, reserved: Int = 0): ByteArray =
-    nonce + byteArrayOf(maxStreams.toByte(), reserved.toByte()) + le16(maxValue)
+/**
+ * HELLO body: `nonce:u64, max_streams:u8 (3), p4_flags:u8, max_value:u16, caps:u32` (16 bytes; the
+ * P4 announces caps 3: relay and console). [reserved] is the P4 flag byte.
+ */
+fun helloBody(maxValue: Int, nonce: ByteArray = P4_NONCE, maxStreams: Int = 3, reserved: Int = 0, caps: Long = 3): ByteArray =
+    nonce + byteArrayOf(maxStreams.toByte(), reserved.toByte()) + le16(maxValue) + le32(caps)
 
 /** OPEN body: `receive_limit:u32, port:u16, address_type:u8, host_length:u8, host`. */
 fun openBody(type: Int, host: ByteArray, port: Int, receiveLimit: Long = 1024, hostLength: Int = host.size): ByteArray =
@@ -236,15 +260,15 @@ fun deliver(session: PipeSession, hexFrame: String, now: Long = 1): PipeSession.
  * notification: peek, then accept. Returns the frames in order; each must fit the session's
  * current value. Fails the test after [limit] frames (a runaway producer).
  */
-fun drain(session: PipeSession, limit: Int = 2000): List<WireFrame> {
+fun drain(session: PipeSession, limit: Int = 2000, now: Long = testNow): List<WireFrame> {
     val out = ArrayList<WireFrame>()
     val buf = ByteArray(512)
     while (true) {
-        val n = session.peek(buf)
+        val n = session.peek(buf, now)
         if (n == 0) return out
         assertTrue("phone frame of $n bytes exceeds value ${session.value}", n <= session.value)
         out += WireFrame(buf.copyOf(n))
-        assertTrue("accept() refused the frame peek() returned", session.accept())
+        assertTrue("accept() refused the frame peek() returned", session.accept(now))
         if (out.size > limit) fail("the phone produced more than $limit frames")
     }
 }
@@ -319,9 +343,15 @@ class PipeRig(
     private val admit: (PipeTarget) -> PipeError? = { null },
     val random: FakeRandom = FakeRandom(PHONE_NONCE),
     val maxFrame: Int = specValue(mtu),
+    console: PipeSession.ConsoleSink? = null,
+    relayOn: Boolean = true,
+    consoleWanted: Boolean = false,
 ) {
     val admitted = ArrayList<PipeTarget>()
-    val session = PipeSession(maxFrame, start, { target -> admitted.add(target); admit(target) }, random)
+    val session = PipeSession(
+        maxFrame, start, { target -> admitted.add(target); admit(target) }, random,
+        console = console, relayOn = relayOn, consoleWanted = consoleWanted,
+    )
     val device = Device(maxFrame)
 
     /**
@@ -334,7 +364,7 @@ class PipeRig(
         val frames = drain(session)
         val ack = messagesOf(frames).single()
         assertEquals("HELLO_ACK opcode", Op.HELLO_ACK, ack.op)
-        assertEquals("HELLO_ACK length", 20, ack.body.size)
+        assertEquals("HELLO_ACK length", 24, ack.body.size)
         device.value = u16(ack.body, 18)
         return frames
     }

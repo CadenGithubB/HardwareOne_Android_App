@@ -71,8 +71,16 @@ class PhonePipeService : Service() {
             ACTION_FORGET -> {
                 store.enabled = false
                 runtime?.forget()
-                // Off the main thread, serialised with every other pipe store write.
-                PhonePipe.storeWrite { store.clear() }
+                // The Keystore wipe runs off the main thread, serialised with every other pipe store
+                // write; until it has run, a start sees no secret (forgetPending).
+                PhonePipe.forgetPending.incrementAndGet()
+                PhonePipe.storeWrite {
+                    try {
+                        store.clear()
+                    } finally {
+                        PhonePipe.forgetPending.decrementAndGet()
+                    }
+                }
                 return shutDown(clearConfigured = true)
             }
             ACTION_RELOAD -> {
@@ -105,7 +113,8 @@ class PhonePipeService : Service() {
         cancelResumeNotification(this)
         // Disabled since the boot receiver looked, or nothing to serve (e.g. a stale resume tap
         // after Forget): stop rather than run, and never re-enable an unconfigured pipe.
-        if ((intent?.action == ACTION_BOOT && !store.enabled) || !(store.hasSecret() && store.config() != null)) {
+        // A secret is enough: the destination is needed only while the relay is on.
+        if ((intent?.action == ACTION_BOOT && !store.enabled) || PhonePipe.forgetPending.get() > 0 || !store.hasSecret()) {
             store.enabled = false
             return shutDown(clearConfigured = false)
         }
@@ -130,6 +139,7 @@ class PhonePipeService : Service() {
                     configured = s.configured,
                     batteryUnrestricted = s.batteryUnrestricted,
                     backgroundRestricted = s.backgroundRestricted,
+                    relayEnabled = s.relayEnabled,
                     error = if (s.backgroundRestricted == true) {
                         "Battery is set to Restricted, so Android stopped the pipe. Set battery to Unrestricted, then open the app."
                     } else {
@@ -150,6 +160,7 @@ class PhonePipeService : Service() {
                 configured = if (clearConfigured) null else s.configured,
                 batteryUnrestricted = s.batteryUnrestricted,
                 backgroundRestricted = s.backgroundRestricted,
+                relayEnabled = s.relayEnabled,
             )
         }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -305,11 +316,14 @@ class PipeRuntime(
     private var admittedEpoch = -1L // pskLock
     /** A secret is stored but cannot be read or derived: the user must enter it again. */
     @Volatile private var secretUnreadable = false
+    /** Which kind the loaded secret is (code or passphrase), for the page; never its value. */
+    @Volatile private var secretKind: PipeSecret.Kind? = null
     private val cooldown = PipeCooldown()
     @Volatile private var paused: String? = null
     private var vpnNetwork: Network? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var wakeForStreams = false
+    /** What the held [wakeLock] is for: [WAKE_HANDSHAKE], [WAKE_RELAY] or [WAKE_CONSOLE]. */
+    private var wakeMode = 0
     private var wakeBytes = -1L
     private var wakeOpened = -1
     /** A short lock taken synchronously, from any thread, the moment work starts (R5, A-1). */
@@ -344,6 +358,9 @@ class PipeRuntime(
         // Called under the engine lock: hand the record to the runtime thread at once.
         onStreamRecord = { record -> log.append(PipeLog.streamLine(record)) },
         clock = { SystemClock.elapsedRealtime() },
+        console = PhonePipe.console,
+        // Off until the destination is loaded (start), then relayWanted().
+        relayOn = false,
     )
     private val gatt: PipeGattServer = PipeGattServer(context, engine, this)
 
@@ -356,9 +373,10 @@ class PipeRuntime(
 
     // ---- PipeGattHost --------------------------------------------------------------------
 
-    override fun ready(): Boolean = config != null && synchronized(pskLock) { psk != null }
+    // The link needs the key only; the destination matters to the relay (RELAY_ON) alone.
+    override fun ready(): Boolean = synchronized(pskLock) { psk != null }
 
-    override fun psk(): ByteArray? = if (config == null) null else synchronized(pskLock) {
+    override fun psk(): ByteArray? = synchronized(pskLock) {
         admittedEpoch = keyEpoch
         psk?.copyOf()
     }
@@ -391,6 +409,7 @@ class PipeRuntime(
             // PBKDF2 runs here, before advertising and never in a Bluetooth callback (R11).
             loadSecret()
             loadConfig()
+            engine.setRelayOn(relayWanted())
             paused = PhonePipe.missingBlePrerequisite(context)
             if (paused == null && bluetoothOn()) gatt.open()
             publish()
@@ -403,7 +422,7 @@ class PipeRuntime(
         tickTask?.cancel(false)
         runCatching { context.unregisterReceiver(adapterReceiver) }
         vpn.stop()
-        // Best-effort RESET 14 through the still-open server, then close it; dispose, not close: a
+        // Best-effort RESET 18 (PAUSED) through the still-open server, then close it; dispose, not close: a
         // task still queued on the runtime thread must not reopen anything.
         engine.shutdown()
         gatt.dispose()
@@ -414,7 +433,7 @@ class PipeRuntime(
         runCatching { if (kickLock.isHeld) kickLock.release() }
     }
 
-    /** The UI stored a new secret or destination. */
+    /** The UI stored a new secret, destination or relay switch. */
     fun reload() = post {
         val sv = store.secretVersion
         val cv = store.configVersion
@@ -438,14 +457,19 @@ class PipeRuntime(
                 config = next // the same destination again: nothing to end
             }
         }
+        // RELAY_ON follows the switch and the destination; the link stays up either way.
+        engine.setRelayOn(relayWanted())
         gatt.refreshAdvertising()
         publish()
     }
 
-    /** Forget: end the session and delete this phone's secret and destination. */
+    /**
+     * Forget: end the session and drop this phone's key and destination from memory. The store
+     * itself is wiped by the service on the pipe store thread (Keystore I/O, serialised with every
+     * other store write), not here on the main thread.
+     */
     fun forget() {
         engine.cancel()
-        store.clear()
         config = null
         wipePsk()
     }
@@ -453,6 +477,7 @@ class PipeRuntime(
     private fun loadSecret() {
         secretVersion = store.secretVersion
         val secret = runCatching { store.secret() }.getOrNull()
+        secretKind = secret?.let { PipeSecret.kindOf(it) }
         val derived = secret?.let { s -> runCatching { PipeSecret.derivePsk(s) }.getOrNull().also { s.fill(0) } }
         secretUnreadable = derived == null && store.hasSecret()
         synchronized(pskLock) {
@@ -467,6 +492,8 @@ class PipeRuntime(
             keyEpoch++
         }
     }
+
+    private fun relayWanted(): Boolean = store.relayEnabled && config != null
 
     private fun loadConfig() {
         configVersion = store.configVersion
@@ -543,8 +570,12 @@ class PipeRuntime(
                 serverOpen = gatt.isOpen,
                 advertising = gatt.isAdvertising,
                 advertiseError = gatt.advertiseError ?: gatt.openError,
-                configured = PhonePipe.Configured(c?.target?.display(), !secretUnreadable && (ready() || store.hasSecret()), store.lastAuthenticatedAt)
-                    .takeIf { v -> v.target != null || v.hasSecret },
+                configured = PhonePipe.Configured(
+                    c?.target?.display(), !secretUnreadable && (ready() || store.hasSecret()), store.lastAuthenticatedAt,
+                    secretKind = if (secretUnreadable) null else secretKind,
+                ).takeIf { v -> v.target != null || v.hasSecret },
+                relayEnabled = store.relayEnabled,
+                consoleAuto = store.consoleAuto,
                 secretUnreadable = secretUnreadable,
                 droppedCallbacks = gatt.droppedCallbacks,
                 paused = paused,
@@ -559,29 +590,57 @@ class PipeRuntime(
 
     /**
      * Partial wake lock from admission to READY (the handshake's deadlines must keep counting while
-     * locked, R5) and while streams are live. The streams' timeout is a real cap: after it expires
-     * it is taken again only if stream bytes moved meanwhile, so a stream left open without traffic
-     * cannot keep the CPU awake indefinitely.
+     * locked, R5), while relay streams are live, and briefly after the phone sends on the console
+     * (an OTA upload or a command's reply must not stall with the screen off).
+     *
+     * The relay timeout is a real cap: after it expires it is taken again only if stream bytes
+     * moved meanwhile, so a stream left open without traffic cannot keep the CPU awake
+     * indefinitely. An open console alone holds the lock only [CONSOLE_WAKE_MS] past the phone's
+     * last console bytes: device output by itself arrives over Bluetooth, which wakes the phone
+     * anyway, and counting it kept the CPU awake all night for a board that logs. Link keepalives
+     * count as neither.
      */
     private fun updateWakeLock(stats: PipeStats) {
         // The handshake, and a teardown's last timers, are short and bounded (ENG-5).
         val handshake = stats.stage == "handshake" || stats.stage == "secure" || stats.stage == "ending"
-        val streams = stats.liveStreams > 0
-        if (!handshake && !streams) {
-            releaseWakeLock()
+        val mode = when {
+            stats.liveStreams > 0 -> WAKE_RELAY
+            handshake -> WAKE_HANDSHAKE
+            stats.consoleOpen -> WAKE_CONSOLE
+            else -> {
+                releaseWakeLock()
+                return
+            }
+        }
+        val activity = when (mode) {
+            WAKE_RELAY -> stats.bytesUp + stats.bytesDown + PhonePipe.console.traffic
+            WAKE_CONSOLE -> PhonePipe.console.sentTraffic
+            else -> 0L
+        }
+        val held = wakeLock?.isHeld == true
+        if (held && wakeMode == mode) {
+            // A console lock runs from the phone's last console bytes: re-arm it on new ones.
+            if (mode == WAKE_CONSOLE && activity != wakeBytes) {
+                wakeBytes = activity
+                wakeLock?.acquire(CONSOLE_WAKE_MS)
+            }
             return
         }
-        val bytes = stats.bytesUp + stats.bytesDown
-        if (wakeLock?.isHeld == true && wakeForStreams == streams) return
-        // An expired stream lock is taken again only for traffic or a newly opened stream.
-        if (streams && !handshake && wakeLock != null && wakeLock?.isHeld != true && bytes == wakeBytes && stats.opened == wakeOpened) return
+        // An expired lock is taken again only for activity or a newly opened stream.
+        if (!held && wakeMode == mode && mode != WAKE_HANDSHAKE && wakeLock != null && activity == wakeBytes && stats.opened == wakeOpened) return
         releaseWakeLock()
-        wakeBytes = bytes
+        wakeBytes = activity
         wakeOpened = stats.opened
-        wakeForStreams = streams
+        wakeMode = mode
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HardwareOne:pipe").apply {
             setReferenceCounted(false)
-            acquire(if (streams) STREAM_WAKE_MS else HANDSHAKE_WAKE_MS)
+            acquire(
+                when (mode) {
+                    WAKE_RELAY -> STREAM_WAKE_MS
+                    WAKE_CONSOLE -> CONSOLE_WAKE_MS
+                    else -> HANDSHAKE_WAKE_MS
+                },
+            )
         }
     }
 
@@ -639,6 +698,11 @@ class PipeRuntime(
     private companion object {
         /** Safety net only; streams are bounded by the device's own 300 s chat limit. */
         const val STREAM_WAKE_MS = 10 * 60 * 1000L
+        /** How long the console keeps the CPU up after the phone's last console bytes. */
+        const val CONSOLE_WAKE_MS = 30_000L
+        const val WAKE_HANDSHAKE = 1
+        const val WAKE_RELAY = 2
+        const val WAKE_CONSOLE = 3
         /** Covers the 4.5 s handshake and the 3 s inner HELLO with margin. */
         const val HANDSHAKE_WAKE_MS = 15_000L
         /** Bridges the gap until the stage- or stream-driven lock above takes over. */

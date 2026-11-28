@@ -8,11 +8,18 @@ import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 
 /**
- * The dedicated pipe passphrase (HW1-PIPE-v1, decision Q6 / A-7 / A-9): entry rules and the PSK
- * derivation. Both sides must derive from the same bytes, so [normalize] accepts only what the P4's
- * serial command `phonepipesecret` would store unchanged (Bluetooth.cpp `cmd_phonepipesecret`,
- * `blePassphrasePolicyError`), and refuses rather than reinterprets anything it would read
- * differently. Nothing here logs or echoes the secret; refusal reasons never contain input text.
+ * The phone link secret (HW1-PIPE-v1, decision Q6 / A-7 / A-9): entry rules and the PSK
+ * derivation. The secret is either
+ *  - a **pairing code** made by HardwareOne's `phone pair new` (16 symbols, [PipePairCode]): relay
+ *    and the app console. Any spelling the device accepts is canonicalised to the 16 uppercase
+ *    symbols, exactly as the device stores it, before PBKDF2. A code typed on the device with
+ *    `phone secret <code>` is canonicalised the same way but gives the relay only; or
+ *  - a **passphrase** set with `phone secret <passphrase>` on the device: relay only.
+ *
+ * Both sides must derive from the same bytes, so [normalize] accepts only what the device's
+ * `phone secret` command (BLE_Server.cpp `phoneSecretCommand`, `blePassphrasePolicyError`) stores,
+ * and refuses rather than reinterprets anything it would read differently. Nothing here logs or
+ * echoes the secret; refusal reasons never contain input text.
  */
 object PipeSecret {
     const val MIN_BYTES = 10
@@ -20,9 +27,15 @@ object PipeSecret {
     const val ITERATIONS = 100_000
     const val SALT = "HW1-PIPE-v1"
 
+    /** Which kind of secret is stored (shown to the user; the value never is). */
+    enum class Kind { CODE, PASSPHRASE }
+
     sealed class Result {
-        /** The exact bytes to store and derive from (trimmed UTF-8). The caller owns and wipes them. */
-        class Ok(val bytes: ByteArray) : Result()
+        /**
+         * The exact bytes to store and derive from: the canonical code, or the trimmed UTF-8
+         * passphrase. The caller owns and wipes them.
+         */
+        class Ok(val bytes: ByteArray, val kind: Kind) : Result()
 
         /** Why the entry was refused: a short user-facing sentence without the input. */
         class Invalid(val reason: String) : Result()
@@ -31,11 +44,15 @@ object PipeSecret {
     /**
      * Applies the firmware command's checks in its order: no NUL/CR/LF (the serial console cannot
      * enter them), strict UTF-8, trim of outer ASCII whitespace bytes (Arduino `String::trim`),
-     * empty, at most [MAX_BYTES], then the strength policy (at least [MIN_BYTES]; ASCII upper,
-     * lower, digit, punctuation). Lengths are UTF-8 bytes, as the firmware counts them. "clear" is
-     * the firmware's own keyword, but no spelling of it can pass the length rule.
+     * empty, at most [MAX_BYTES]; then a valid pairing code in any accepted spelling becomes its
+     * canonical form ([Kind.CODE]); anything else must pass the strength policy (at least
+     * [MIN_BYTES]; ASCII upper, lower, digit, punctuation) and is kept as typed. Lengths are UTF-8
+     * bytes, as the firmware counts them. "clear" is the firmware's own keyword, but no spelling of
+     * it can pass the length rule.
      */
     fun normalize(input: CharSequence): Result {
+        // A pasted code may carry a trailing newline: the code's own outer trim covers CR/LF too.
+        codeEntry(input)?.let { return Result.Ok(it, Kind.CODE) }
         for (i in 0 until input.length) {
             val c = input[i]
             if (c == '\u0000' || c == '\r' || c == '\n') {
@@ -63,8 +80,13 @@ object PipeSecret {
             if (length > MAX_BYTES) {
                 return Result.Invalid("The passphrase must be at most $MAX_BYTES bytes (accented letters and emoji take 2 to 4 bytes each).")
             }
-            policyError(encoded, start, end)?.let { return Result.Invalid(it) }
-            return Result.Ok(encoded.copyOfRange(start, end))
+            val trimmedBytes = encoded.copyOfRange(start, end)
+            try {
+                policyError(encoded, start, end)?.let { return Result.Invalid(codeHint(trimmedBytes) ?: it) }
+                return Result.Ok(trimmedBytes.copyOf(), Kind.PASSPHRASE)
+            } finally {
+                trimmedBytes.fill(0)
+            }
         } finally {
             out.array().fill(0)
         }
@@ -80,6 +102,39 @@ object PipeSecret {
         generator.init(secret, SALT.toByteArray(Charsets.US_ASCII), ITERATIONS)
         return (generator.generateDerivedMacParameters(256) as KeyParameter).key
     }
+
+    /**
+     * The canonical code when [input] is a pairing code in any spelling the device accepts (ASCII,
+     * at most [MAX_BYTES] after the outer trim, as `phone secret` checks before parsing), else null.
+     */
+    private fun codeEntry(input: CharSequence): ByteArray? {
+        if (input.length > 4 * MAX_BYTES || input.any { it.code >= 0x80 }) return null
+        val bytes = ByteArray(input.length) { input[it].code.toByte() }
+        try {
+            var start = 0
+            var end = bytes.size
+            while (start < end && trimmed(bytes[start])) start++
+            while (end > start && trimmed(bytes[end - 1])) end--
+            if (end - start > MAX_BYTES) return null
+            return PipePairCode.canonical(bytes)
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    /** Which kind [stored] (normalised bytes as saved) is: a canonical code or a passphrase. */
+    fun kindOf(stored: ByteArray): Kind = if (PipePairCode.isCanonical(stored)) Kind.CODE else Kind.PASSPHRASE
+
+    /**
+     * A refused entry of 16 code symbols whose check symbol does not match is a mistyped pairing
+     * code: say so instead of quoting the passphrase rules. Never contains the input.
+     */
+    private fun codeHint(trimmed: ByteArray): String? =
+        if (PipePairCode.diagnose(trimmed) == PipePairCode.Fault.CHECK) {
+            "That pairing code has a typo (its check symbol does not match). Compare it with the code HardwareOne showed."
+        } else {
+            null
+        }
 
     /** `blePassphrasePolicyError`: length first, then each class in the firmware's order. */
     private fun policyError(b: ByteArray, start: Int, end: Int): String? {

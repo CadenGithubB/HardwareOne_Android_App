@@ -95,7 +95,7 @@ class PipeEngineRoutesTest {
         assertEquals(PipeEndKind.TRANSPORT, r.awaitEnd().end.kind)
     }
 
-    /** The encrypted RESET 14 of cancel() waits out the 30 ms gap after the previous notification. */
+    /** The encrypted RESET 18 (PAUSED) of cancel() waits out the 30 ms gap after the previous notification. */
     @Test
     fun theFinalResetKeepsTheNotificationPacing() {
         r.ready(link = FakeLink(r.clock).apply { completeInline = true })
@@ -110,7 +110,7 @@ class PipeEngineRoutesTest {
         val frames = r.sync()
         val pong = frames.single { it.op == Op.PONG }
         val reset = frames.single { it.op == Op.RESET && it.id == 0 }
-        assertEquals(toHex(le16(PipeError.CANCELLED.code)), toHex(reset.body))
+        assertEquals(toHex(le16(PipeError.PAUSED.code)), toHex(reset.body))
         val gapMs = (reset.sent.atNanos - pong.sent.atNanos) / 1_000_000.0
         assertTrue("RESET $gapMs ms after the previous notification", gapMs >= PipeEngine.NOTIFY_INTERVAL_MS - 1.0)
         assertTrue("disconnect after the RESET", r.link.disconnects.single() > reset.sent.atNanos)

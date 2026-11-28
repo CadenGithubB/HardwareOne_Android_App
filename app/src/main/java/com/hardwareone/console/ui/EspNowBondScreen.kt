@@ -39,13 +39,15 @@ import com.hardwareone.console.ui.theme.LocalHwColors
 
 /**
  * ESP-NOW Bond view: this (BLE-connected) device and its bonded peer, from `bondstatus json` (the
- * gateway tracks the peer live via the bond heartbeat). Read-only status + the bond controls
- * (connect/disconnect, role, resync). Reached from the "Bond" card on the ESP-NOW page.
+ * gateway tracks the peer live via the bond heartbeat). Status, what the partner answered about
+ * the bond, and the bond controls (connect/disconnect, role, resync). Bond mode is experimental in
+ * firmware 1.0. Reached from the "Bond" card on the ESP-NOW page.
  */
 @Composable
 fun EspNowBondScreen(
     bond: EspNowBond?,
     onSwapRoles: () -> Unit,
+    onRoleAuto: () -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onResync: () -> Unit,
@@ -62,6 +64,8 @@ fun EspNowBondScreen(
                     }
                     Spacer(Modifier.width(4.dp))
                     Text("Bond", color = hw.onGradient, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.width(8.dp))
+                    Text("experimental", color = hw.muted, style = MaterialTheme.typography.labelMedium)
                 }
                 Spacer(Modifier.height(8.dp))
                 Column(
@@ -85,17 +89,44 @@ fun EspNowBondScreen(
                         else -> {
                             SectionCard("This device") {
                                 InfoRow("Role", bond.role)
+                                if (bond.roleSourceText.isNotEmpty()) InfoRow("Role from", bond.roleSourceText)
                             }
                             SectionCard("Bonded peer") {
                                 InfoRow("Name", bond.peerName.ifEmpty { "—" })
                                 if (bond.peer.isNotEmpty()) InfoRow("MAC", bond.peer)
-                                if (bond.peerRole.isNotEmpty()) InfoRow("Role", bond.peerRole)
+                                // The peer's role is only known to be the opposite while it agreed
+                                // without a role conflict.
+                                when {
+                                    bond.roleConflict -> InfoRow("Role", "same as this device")
+                                    bond.peerRole.isNotEmpty() -> InfoRow("Role", bond.peerRole)
+                                }
+                                InfoRow("Agreement", bond.agreementText)
                                 InfoRow("Online", yn(bond.online))
                                 InfoRow("Sync", bond.syncState)
                             }
+                            if (bond.agreement == "declined" || bond.roleConflict || bond.agreement == "unknown") {
+                                Text(
+                                    when {
+                                        bond.roleConflict -> "Both devices have the same role. Swap roles, or make one automatic."
+                                        bond.agreement == "declined" && bond.reasonText.isNotEmpty() -> "The peer declined: ${bond.reasonText}."
+                                        else -> "The peer has not confirmed the bond yet. Run bondconnect on it too."
+                                    },
+                                    color = hw.danger, style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
                             SectionCard("Link") {
                                 InfoRow("Heartbeats", "↑ ${bond.heartbeatsSent}   ↓ ${bond.heartbeatsReceived}")
-                                if (bond.online) InfoRow("Last beat", "${bond.lastHeartbeatAgoSec}s ago")
+                                InfoRow("Last beat", if (bond.heartbeatSeen) "${bond.lastHeartbeatAgoSec}s ago" else "none yet")
+                                bond.forwardSetting?.let { on ->
+                                    InfoRow(
+                                        "Forward to mesh",
+                                        when {
+                                            !on -> "off"
+                                            bond.forwarding -> "on"
+                                            else -> "on, not now" + bond.forwardWhyNot.let { if (it.isEmpty()) "" else " (${it.replace('_', ' ')})" }
+                                        },
+                                    )
+                                }
                                 // Sync is one-way (worker → master): the master pulls cap+manifest+settings
                                 // FROM the worker; the worker only sends. So show each role its own flags —
                                 // a master never "sends" settings, a worker never "receives" them.
@@ -112,15 +143,20 @@ fun EspNowBondScreen(
                                 color = hw.muted, style = MaterialTheme.typography.labelSmall,
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                PrimaryButton(onClick = onConnect, text = "Connect")
+                                // A running, agreed bond refuses bondconnect (use Re-sync instead).
+                                if (!(bond.agreed && bond.online)) PrimaryButton(onClick = onConnect, text = "Connect")
                                 PrimaryButton(onClick = onDisconnect, text = "Disconnect")
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 PrimaryButton(onClick = onResync, text = "Re-sync")
                                 PrimaryButton(onClick = { confirmSwap = true }, text = "Swap roles")
                             }
+                            if (bond.roleChosen) {
+                                PrimaryButton(onClick = onRoleAuto, text = "Make role automatic")
+                            }
                             Text(
-                                "Re-sync re-exchanges capabilities/manifest/settings — use if the peer looks stale.",
+                                "Re-sync re-exchanges capabilities/manifest/settings — use if the peer looks stale. " +
+                                    "A role set here is kept by later connects; 'automatic' lets the partner's choice (or the address) decide.",
                                 color = hw.muted, style = MaterialTheme.typography.labelSmall,
                             )
                             Spacer(Modifier.height(8.dp))

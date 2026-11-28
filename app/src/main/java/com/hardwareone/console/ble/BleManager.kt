@@ -21,33 +21,48 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
+import com.hardwareone.console.pipe.PhonePipe
+import com.hardwareone.console.pipe.PipeConsole
 import com.hardwareone.console.security.SecureChannel
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /**
- * A small, coroutine-friendly wrapper around the raw `android.bluetooth` GATT API that
- * drives the firmware-mandated connect sequence and exposes everything the UI needs as
- * flows.
+ * The app console's connection, on one of two Bluetooth links at a time ([transport]):
  *
- * Security is **app-layer** (HardwareOne Secure Channel v1): no BLE pairing/bonding. When a
- * PSK is configured ([setPsk]) the manager runs the X25519/ChaCha20-Poly1305 handshake
- * after subscribing and before "Ready", then frames all REQUEST/RESPONSE traffic through
- * [SecureChannel]. With no PSK it talks plaintext, exactly as the firmware's plaintext mode.
+ *  - **Direct** ([ConsoleTransport.DIRECT]): a small, coroutine-friendly wrapper around the raw
+ *    `android.bluetooth` GATT API that drives the firmware-mandated connect sequence. Security is
+ *    **app-layer** (HardwareOne Secure Channel v1): no BLE pairing/bonding. When a PSK is
+ *    configured ([setPsk]) the manager runs the X25519/ChaCha20-Poly1305 handshake after
+ *    subscribing and before "Ready", then frames all REQUEST/RESPONSE traffic through
+ *    [SecureChannel]. With no PSK it talks plaintext, exactly as the firmware's plaintext mode.
+ *    On firmware 1.0 the device offers this only in its console server role (`openconsole`).
+ *  - **Phone link** ([ConsoleTransport.PHONE_LINK]): the console stream the device runs inside the
+ *    phone link ([PhoneLinkConsole] over [PhonePipe.console]); "Ready" = the stream is open.
  *
- * Threading: GATT callbacks arrive on a binder thread; we only touch thread-safe
- * [MutableStateFlow.value] / [MutableSharedFlow.tryEmit]. GATT operations are serialised
- * through a tiny queue. Timeouts / idle flushing run on a main-thread [Handler].
+ * Everything above the link — the request layer (ids, replies, captures, checked commands),
+ * sign-in tracking, cards, the watchdog, binary bodies, traffic counters — is [ConsoleCore],
+ * shared by both. Switching to one
+ * link ends the other; detaching the console never stops the phone link or its relay.
+ *
+ * Threading: GATT callbacks arrive on a binder thread and the link's events on its collector; we
+ * only touch thread-safe [MutableStateFlow.value] / tryEmit there. GATT operations are serialised
+ * through a tiny queue. Timeouts, idle flushing and every transport switch run on a main-thread
+ * [Handler].
  */
 @SuppressLint("MissingPermission") // every BLE call site is guarded by a runtime check.
 class BleManager(context: Context) {
 
     private val appContext = context.applicationContext
     private val handler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val bluetoothManager: BluetoothManager? =
         ContextCompat.getSystemService(appContext, BluetoothManager::class.java)
@@ -55,35 +70,73 @@ class BleManager(context: Context) {
     private val scanner: BluetoothLeScanner?
         get() = adapter?.bluetoothLeScanner
 
+    private val timers = object : ConsoleCore.Timers {
+        override fun post(r: Runnable) { handler.post(r) }
+        override fun postDelayed(r: Runnable, delayMs: Long) { handler.postDelayed(r, delayMs) }
+        override fun remove(r: Runnable) = handler.removeCallbacks(r)
+    }
+
+    /** What the shared console logic sees of the link in use. */
+    private val coreLink = object : ConsoleCore.Link {
+        override val ready: Boolean
+            get() = if (linkMode) link.open else _state.value is ConnectionState.Ready
+        override fun write(command: String): Boolean = if (linkMode) link.write(command) else writeDirect(command)
+        override val lineCapacity: Int get() = if (linkMode) link.commandCapacity else directLineCapacity()
+        override fun silenceHint(): String = when {
+            linkMode -> " The phone link is up; HardwareOne may be busy, or its console stopped answering."
+            secureEstablished -> " The secure channel is on; the device's secret may not match this phone's " +
+                "passphrase (Settings → Secure channel)."
+            else -> " If the device requires a secure channel, set its passphrase in " +
+                "Settings → Secure channel."
+        }
+    }
+
+    private val core: ConsoleCore = ConsoleCore(
+        timers, coreLink,
+        clock = { android.os.SystemClock.elapsedRealtime() },
+        debug = { android.util.Log.d("HW1CAP", it) },
+    )
+
     // --- Public state ---------------------------------------------------------------
 
     private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val state: StateFlow<ConnectionState> = _state.asStateFlow()
 
+    private val _transport = MutableStateFlow(ConsoleTransport.DIRECT)
+    /** The link the console uses (or will use: the phone link while it is attached but not open). */
+    val transport: StateFlow<ConsoleTransport> = _transport.asStateFlow()
+
     private val _scanResults = MutableStateFlow<List<DiscoveredDevice>>(emptyList())
     val scanResults: StateFlow<List<DiscoveredDevice>> = _scanResults.asStateFlow()
 
-    private val _authenticated = MutableStateFlow(false)
-    val authenticated: StateFlow<Boolean> = _authenticated.asStateFlow()
+    val authenticated: StateFlow<Boolean> get() = core.authenticated
+
+    /** The signed-in account's role as the login reply named it ("admin" or "user"); null when signed out. */
+    val sessionRole: StateFlow<String?> get() = core.sessionRole
+
+    /** The last sign-in problem the device reported (failed, locked out, session expired). */
+    val authNotice: StateFlow<AuthNotice?> get() = core.authNotice
 
     private val _deviceInfo = MutableStateFlow<DeviceInfo?>(null)
     val deviceInfo: StateFlow<DeviceInfo?> = _deviceInfo.asStateFlow()
 
     /** Plain-text reply lines for the console. */
-    private val _incoming = MutableSharedFlow<String>(extraBufferCapacity = 256)
-    val incoming: SharedFlow<String> = _incoming.asSharedFlow()
+    val incoming: SharedFlow<String> get() = core.incoming
 
     /** Connection lifecycle / info / error lines for the console. */
-    private val _messages = MutableSharedFlow<BleMessage>(extraBufferCapacity = 128)
-    val messages: SharedFlow<BleMessage> = _messages.asSharedFlow()
+    val messages: SharedFlow<BleMessage> get() = core.messages
 
     /** Off-console captured command replies (e.g. `status json`), keyed by [Capture.tag]. */
-    private val _captures = MutableSharedFlow<Capture>(extraBufferCapacity = 8)
-    val captures: SharedFlow<Capture> = _captures.asSharedFlow()
+    val captures: SharedFlow<Capture> get() = core.captures
 
     /** Unsolicited notification cards pushed by the device — see [DeviceNotification]. */
-    private val _notifications = MutableSharedFlow<DeviceNotification>(extraBufferCapacity = 32)
-    val notifications: SharedFlow<DeviceNotification> = _notifications.asSharedFlow()
+    val notifications: SharedFlow<DeviceNotification> get() = core.notifications
+
+    /** Verbs the device answered `unknown_command` for (see [ConsoleCore.unsupportedVerbs]). */
+    val unsupportedVerbs: SharedFlow<String> get() = core.unsupportedVerbs
+
+    /** Bytes moved over the current link this session (raw GATT payloads / console records). */
+    val traffic: StateFlow<BleTraffic> get() = core.traffic
 
     val isBluetoothSupported: Boolean get() = adapter != null
     val isBluetoothEnabled: Boolean get() = adapter?.isEnabled == true
@@ -92,9 +145,13 @@ class BleManager(context: Context) {
 
     @Volatile private var psk: ByteArray? = null
     private var channel: SecureChannel? = null
-    private var secureEstablished = false
-    private val rxLock = Any()
-    private val rxBuffer = StringBuilder()
+    @Volatile private var secureEstablished = false
+    /**
+     * A REJECT 0x03 (the device renewed its console session under our channel) re-ran the
+     * handshake, and no message has been decrypted on the new channel yet: a second REJECT now
+     * ends the link instead of handshaking in a loop.
+     */
+    private var rehandshakeSpent = false
 
     // Secure mode is *expected* as soon as we know a passphrase is configured — which the
     // ViewModel knows synchronously at startup, before the PSK has been derived on a background
@@ -121,26 +178,112 @@ class BleManager(context: Context) {
     private var gatt: BluetoothGatt? = null
     private var requestChar: BluetoothGattCharacteristic? = null
     private var responseChar: BluetoothGattCharacteristic? = null
-    private var statusChar: BluetoothGattCharacteristic? = null
 
     private var lastDevice: BluetoothDevice? = null
     private var currentName: String = "HardwareOne"
     private var negotiatedMtu: Int = 23
 
-    // Per-session raw byte counters (reset on each connect).
-    private val _traffic = MutableStateFlow(BleTraffic(0, 0))
-    val traffic: StateFlow<BleTraffic> = _traffic.asStateFlow()
-    private fun addRx(n: Int) { _traffic.value = _traffic.value.let { it.copy(rxBytes = it.rxBytes + n) } }
-    private fun addTx(n: Int) { _traffic.value = _traffic.value.let { it.copy(txBytes = it.txBytes + n) } }
     private var userInitiatedDisconnect = false
     // Auto-reconnect: only after a session was established, only on an *unexpected* drop, bounded.
     private var sessionEstablished = false
     private var autoReconnectAttempt = 0
     private val autoReconnectRunnable = Runnable { lastDevice?.let { doConnect(it) } }
 
+    // --- Phone link -----------------------------------------------------------------
+
+    /** The console runs on the phone link (set and cleared on the handler thread only). */
+    @Volatile private var linkMode = false
+    /** The user let the link's console go: no automatic attach until the link offers it anew. */
+    private var linkDetachedByUser = false
+    private var linkWasOffered = false
+
+    private val link: PhoneLinkConsole = PhoneLinkConsole(PhonePipe.console, core, timers, scope) { handler.post { publishLink() } }
+
+    init {
+        // Auto-attach follows the link's offer and the setting; the label follows the stream.
+        scope.launch { PhonePipe.state.collect { handler.post { evaluateAutoAttach() } } }
+        scope.launch { PhonePipe.console.state.collect { handler.post { publishLink() } } }
+        scope.launch { _state.collect { handler.post { evaluateAutoAttach() } } }
+    }
+
+    /** The phone link is up and its device offers the console (`phone pair new` code, `bleconsole on`). */
+    fun linkOffersConsole(): Boolean = PhonePipe.state.value.let {
+        it.running && it.stats.stage == "ready" && it.stats.consoleOffered
+    }
+
+    /**
+     * Run the console over the phone link (the Devices page's "via phone link" entry, and the
+     * automatic attach). A direct connection is ended first: one transport at a time.
+     */
+    fun attachLink() {
+        if (Looper.myLooper() != Looper.getMainLooper()) { handler.post { attachLink() }; return }
+        linkDetachedByUser = false
+        if (linkMode) return
+        stopScan()
+        if (gatt != null || (_state.value !is ConnectionState.Disconnected && _state.value !is ConnectionState.Failed)) {
+            emitInfo("Ending the direct connection: the console moves to the phone link.")
+            endDirect()
+        }
+        linkMode = true
+        _transport.value = ConsoleTransport.PHONE_LINK
+        _secureFailure.value = null
+        core.resetTraffic()
+        core.signOut()
+        emitInfo("Opening the console over the phone link…")
+        link.attach()
+        publishLink()
+    }
+
+    /** "Detach console": let the link's console go. The phone link and its relay stay up. */
+    private fun detachLink(byUser: Boolean) {
+        if (!linkMode) return
+        if (byUser) linkDetachedByUser = true
+        linkMode = false
+        link.detach()
+        _transport.value = ConsoleTransport.DIRECT
+        _deviceInfo.value = null
+        _state.value = ConnectionState.Disconnected
+        emitInfo("Console detached from the phone link (the link and its relay stay up).")
+    }
+
+    /** Main thread: the link's state as this manager's [state] and [deviceInfo]. */
+    private fun publishLink() {
+        if (!linkMode) return
+        val st = PhonePipe.console.state.value
+        _state.value = when {
+            link.open -> ConnectionState.Ready(LINK_NAME, 0)
+            st == PipeConsole.State.OPENING || st == PipeConsole.State.OPEN -> ConnectionState.Connecting(LINK_NAME)
+            else -> ConnectionState.Disconnected
+        }
+        val info = link.info
+        // No address: the phone link never names the device's (and the app never shows one for it).
+        _deviceInfo.value = DeviceInfo(
+            name = LINK_NAME, address = "", mtu = 0, secure = link.open,
+            firmware = info?.firmware, model = info?.model, viaLink = true,
+        )
+    }
+
+    /** Main thread: attach on its own when the link offers the console, unless told otherwise. */
+    private fun evaluateAutoAttach() {
+        val s = PhonePipe.state.value
+        val offered = linkOffersConsole()
+        // A new offer (the link came back, or the device turned its console on): forget a detach.
+        if (offered && !linkWasOffered) linkDetachedByUser = false
+        linkWasOffered = offered
+        if (!offered || linkMode || linkDetachedByUser || !s.consoleAuto) return
+        val directIdle = gatt == null &&
+            (_state.value is ConnectionState.Disconnected || _state.value is ConnectionState.Failed)
+        if (directIdle) attachLink()
+    }
+
     /** Unregister/teardown. Call from ViewModel.onCleared(). */
     fun release() {
+        if (linkMode) {
+            linkMode = false
+            link.detach()
+        }
         closeGatt()
+        scope.cancel()
     }
 
     // --- Scanning -------------------------------------------------------------------
@@ -184,6 +327,8 @@ class BleManager(context: Context) {
             emitError("BLUETOOTH_SCAN permission not granted.")
             return
         }
+        // Scanning picks the direct path: the link's console (attached, not open) lets go.
+        detachLink(byUser = true)
         _scanResults.value = emptyList()
         val filter = ScanFilter.Builder()
             .setServiceUuid(ParcelUuid(BleConstants.COMMAND_SERVICE))
@@ -216,6 +361,8 @@ class BleManager(context: Context) {
     }
 
     fun connect(device: BluetoothDevice) {
+        // One transport at a time: a direct connect ends the link's console.
+        detachLink(byUser = true)
         // A fresh user-initiated connect: reset the auto-reconnect budget and cancel any pending
         // retry. sessionEstablished stays false until we actually reach Ready, so an initial
         // connect that fails does NOT auto-retry.
@@ -233,12 +380,12 @@ class BleManager(context: Context) {
         stopScan()
         closeGatt()
 
-        _traffic.value = BleTraffic(0, 0)
+        core.resetTraffic()
         lastDevice = device
         currentName = runCatching { device.name }.getOrNull() ?: "HardwareOne"
         userInitiatedDisconnect = false
         _secureFailure.value = null // stale failure dialog must not outlive a fresh attempt
-        _authenticated.value = false
+        core.signOut()
         _deviceInfo.value = DeviceInfo(name = currentName, address = device.address)
 
         _state.value = ConnectionState.Connecting(currentName)
@@ -246,7 +393,18 @@ class BleManager(context: Context) {
         gatt = device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
+    /**
+     * RECONNECT, the widget and the OTA return loop. While the console is on the phone link this
+     * does nothing: the link reconnects by itself and its stream reopens while it is wanted. A link
+     * that offers the console is preferred to a direct attempt (on firmware 1.0 a device offers
+     * the direct console only in its server role, which stops the phone link).
+     */
     fun reconnect() {
+        if (linkMode) return
+        if (linkOffersConsole()) {
+            attachLink()
+            return
+        }
         val device = lastDevice
         if (device == null) {
             emitError("No previous device to reconnect to.")
@@ -255,7 +413,12 @@ class BleManager(context: Context) {
         connect(device)
     }
 
+    /** DISCONNECT (direct) or "Detach console" (phone link). */
     fun disconnect() {
+        if (linkMode) {
+            detachLink(byUser = true)
+            return
+        }
         userInitiatedDisconnect = true
         sessionEstablished = false
         autoReconnectAttempt = 0
@@ -268,6 +431,17 @@ class BleManager(context: Context) {
             closeGatt()
             _state.value = ConnectionState.Disconnected
         }
+    }
+
+    /** End the direct link at once (the console is moving to the phone link). */
+    private fun endDirect() {
+        userInitiatedDisconnect = true
+        sessionEstablished = false
+        autoReconnectAttempt = 0
+        handler.removeCallbacks(autoReconnectRunnable)
+        closeGatt()
+        core.signOut()
+        _state.value = ConnectionState.Disconnected
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -288,7 +462,7 @@ class BleManager(context: Context) {
                 BluetoothGatt.STATE_DISCONNECTED -> {
                     if (userInitiatedDisconnect) {
                         closeGatt()
-                        _authenticated.value = false
+                        core.signOut()
                         _state.value = ConnectionState.Disconnected
                         emitInfo("Disconnected.")
                     } else {
@@ -347,12 +521,12 @@ class BleManager(context: Context) {
             }
             val service = g.getService(BleConstants.COMMAND_SERVICE)
             if (service == null) {
-                fail("Command service not found — is this a HardwareOne device?")
+                fail("Command service not found — is this a HardwareOne device? Its app console must be " +
+                    "running: start it on the device with openconsole.")
                 return
             }
             requestChar = service.getCharacteristic(BleConstants.REQUEST_CHAR)
             responseChar = service.getCharacteristic(BleConstants.RESPONSE_CHAR)
-            statusChar = service.getCharacteristic(BleConstants.STATUS_CHAR)
             if (requestChar == null || responseChar == null) {
                 fail("Required characteristics missing on device.")
                 return
@@ -421,7 +595,7 @@ class BleManager(context: Context) {
     // leaves login gated exactly as a fresh connect — so it's security-neutral.
     private fun onLinkLost(reason: String) {
         closeGatt()
-        _authenticated.value = false
+        core.signOut()
         val canRetry = sessionEstablished && !userInitiatedDisconnect &&
             autoReconnectAttempt < MAX_AUTO_RECONNECT && lastDevice != null && hasConnectPermission()
         if (canRetry) {
@@ -488,12 +662,23 @@ class BleManager(context: Context) {
         }
     }
 
+    /** The device's console session was renewed (REJECT 0x03): a new channel, signed out. */
+    private fun rehandshake() {
+        rehandshakeSpent = true
+        cancelHandshakeTimeout()
+        core.signOut()
+        // Frames sealed under the old channel would only be dropped by the device.
+        synchronized(opLock) { opQueue.removeAll { it is GattOp.WriteRequest } }
+        emitInfo("HardwareOne renewed its console session; securing the channel again. You are signed out.")
+        startSecureHandshake()
+    }
+
     private fun startSecureHandshake() {
         val key = psk ?: return becomeReady(secure = false)
         val ch = SecureChannel(key)
         channel = ch
         secureEstablished = false
-        synchronized(rxLock) { rxBuffer.clear() }
+        core.reset() // no partial reply line of an earlier channel survives into this one
         _state.value = ConnectionState.Securing(currentName)
         emitInfo("Securing channel…")
         scheduleHandshakeTimeout()
@@ -505,8 +690,12 @@ class BleManager(context: Context) {
         when (msg[0]) {
             SecureChannel.T_HELLO_ACK -> {
                 val confirm = ch.onHelloAck(msg)
-                if (confirm != null) enqueue(GattOp.WriteRequest(confirm))
-                else failSecure("Secure handshake failed (bad HELLO_ACK).")
+                when {
+                    confirm != null -> enqueue(GattOp.WriteRequest(confirm))
+                    ch.helloAckVersion(msg)?.let { it != SecureChannel.CHANNEL_VERSION } == true ->
+                        failSecure(VERSION_MISMATCH)
+                    else -> failSecure("Secure handshake failed (bad HELLO_ACK).")
+                }
             }
             SecureChannel.T_CONFIRM_ACK -> {
                 if (ch.onConfirmAck(msg)) {
@@ -519,6 +708,7 @@ class BleManager(context: Context) {
             }
             // The device explicitly refused the secure channel and told us why, instead of
             // going silent — surface that reason rather than letting the handshake time out.
+            // A REJECT may grow at its end: read the bytes we know (at least type and reason).
             SecureChannel.T_REJECT -> {
                 val reason = if (msg.size >= 2) msg[1] else 0
                 failSecure(rejectReason(reason))
@@ -536,10 +726,14 @@ class BleManager(context: Context) {
         SecureChannel.REJECT_AUTH_FAILED ->
             "Wrong passphrase (or the connection was tampered with). " +
                 "Check the passphrase in Settings and try again."
-        // Any other/future reason byte → treat as a generic auth failure (per the contract).
+        SecureChannel.REJECT_NO_CHANNEL ->
+            "The device renewed its console session; connect again to run the secure handshake anew."
+        // Never a passphrase problem: the device speaks another channel version
+        // (REJECT 05 04 <deviceVersion>).
+        SecureChannel.REJECT_VERSION -> VERSION_MISMATCH
+        // Any other/future reason byte → a generic failure (per the contract).
         else ->
-            "Device refused the secure channel (reason ${reason.toInt() and 0xff}). " +
-                "Check the passphrase / device secret."
+            "Device refused the secure channel (reason ${reason.toInt() and 0xff})."
     }
 
     // Terminal secure-handshake failure, surfaced beyond the console. The console does get an
@@ -570,39 +764,29 @@ class BleManager(context: Context) {
     private fun scheduleHandshakeTimeout() = handler.postDelayed(handshakeTimeout, HANDSHAKE_TIMEOUT_MS)
     private fun cancelHandshakeTimeout() = handler.removeCallbacks(handshakeTimeout)
 
-    // Raw-binary reply plumbing (a `fileread … bin` chunk). The firmware sends the file bytes as a
-    // ver=0x02 binary frame IMMEDIATELY BEFORE the JSON header (enc:"raw") that describes them, so we
-    // stash the blob here and the consumer pairs it with that header. Written on the BLE callback
-    // thread, read once from the (main-confined) capture consumer — @Volatile for cross-thread
-    // visibility. Only one `bin` read is ever in flight (transfers are strictly sequential).
-    private val pendingBinaryBody = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
-
-    /** Take and clear the most recent raw-binary Secure-Channel body (see [pendingBinaryBody]).
-     *  getAndSet makes the read-and-clear atomic so a concurrent write can't be silently dropped. */
-    fun consumeBinaryBody(): ByteArray? = pendingBinaryBody.getAndSet(null)
-
-    /** Drop any held raw-binary body. The map loop calls this before each window request so an
-     *  orphan left by a timed-out/mismatched prior window can never be mis-paired with a later
-     *  header; also called on disconnect. */
-    fun clearBinaryBody() { pendingBinaryBody.set(null) }
-
     // --- Inbound (notifications) ----------------------------------------------------
 
     private fun handleNotification(characteristic: BluetoothGattCharacteristic, value: ByteArray) {
         if (characteristic.uuid != BleConstants.RESPONSE_CHAR) return
-        addRx(value.size)
-        onAnyReply()
+        core.addRx(value.size)
+        core.beginFrame()
         val ch = channel
         if (ch == null) {
-            // Plaintext mode: one notification == one reply (may contain '\n').
-            val text = interceptNotifications(value.toString(Charsets.UTF_8)) ?: return
-            if (captureConsume(text)) return
-            updateAuthFromReply(text)
-            _incoming.tryEmit(text)
+            // Plaintext mode: one notification == one message (may contain '\n').
+            core.onPlainReply(value)
             return
         }
         if (ch.state != SecureChannel.State.ESTABLISHED) {
             handleHandshakeMessage(ch, value)
+            return
+        }
+        // A REJECT on an established channel (0x03: the console session was renewed under it, and
+        // the device sends one per session): handshake again, once; anything else ends the link.
+        if (value.size >= 2 && value[0] == SecureChannel.T_REJECT) {
+            when (SecureChannel.establishedRejectAction(value[1], rehandshakeSpent)) {
+                SecureChannel.RejectAction.REHANDSHAKE -> rehandshake()
+                SecureChannel.RejectAction.FAIL -> failSecure(rejectReason(value[1]))
+            }
             return
         }
         // Established: decrypt a DATA frame, then reassemble the device→app message it's a fragment
@@ -610,19 +794,17 @@ class BleManager(context: Context) {
         // leaves it incomplete (expired in SecureChannel), and the waiting capture's timeout re-asks.
         val pt = ch.decrypt(value)
         if (pt != null) {
+            rehandshakeSpent = false // the channel works: a later renewal may handshake again
             // Reassemble the framed device→app message this fragment belongs to (lockstep with the
             // firmware framing); it surfaces only once its last fragment arrives.
             val msg = ch.reassemble(pt, android.os.SystemClock.elapsedRealtime())
             if (msg != null) {
                 if (msg.binary) {
-                    // Raw binary blob (a `fileread … bin` chunk). Hold it for the JSON header
-                    // (enc:"raw") that follows — never UTF-8-decode or console-echo opaque bytes.
-                    pendingBinaryBody.set(msg.bytes)
+                    // A binary message (`@<id> out <len>\n` + a `fileread … bin` window): tied to
+                    // its request by the id — never UTF-8-decoded or console-echoed.
+                    core.onBinaryMessage(msg.bytes)
                 } else {
-                    val s = String(msg.bytes, Charsets.UTF_8)
-                    // Terminate the message so appendSecureRx emits its final line now (each reassembled
-                    // message is a complete unit — no cross-message buffering).
-                    appendSecureRx(if (s.endsWith("\n")) s else s + "\n")
+                    core.onMessage(msg.bytes)
                 }
             }
         } else {
@@ -638,258 +820,31 @@ class BleManager(context: Context) {
         }
     }
 
-    /** Reassemble the device's chunked, unframed reply stream into console lines. */
-    private fun appendSecureRx(text: String) {
-        synchronized(rxLock) { rxBuffer.append(text) }
-        while (true) {
-            val line = synchronized(rxLock) {
-                val idx = rxBuffer.indexOf("\n")
-                if (idx < 0) return@synchronized null
-                rxBuffer.substring(0, idx).also { rxBuffer.delete(0, idx + 1) }
-            } ?: break
-            emitSecureLine(line)
-        }
-        // Flush a trailing partial line shortly after the stream goes quiet.
-        handler.removeCallbacks(idleFlush)
-        handler.postDelayed(idleFlush, IDLE_FLUSH_MS)
-    }
-
-    private val idleFlush = Runnable {
-        val s = synchronized(rxLock) {
-            if (rxBuffer.isEmpty()) null else rxBuffer.toString().also { rxBuffer.clear() }
-        }
-        if (s != null) emitSecureLine(s)
-    }
-
-    private fun emitSecureLine(line: String) {
-        val l = interceptNotifications(line.trimEnd('\r')) ?: return
-        if (captureConsume(l)) return
-        updateAuthFromReply(l)
-        _incoming.tryEmit(l)
-    }
-
-    // --- Unsolicited notification cards ----------------------------------------------
+    // --- Off-console capture (Status / Device pages): see ConsoleCore --------------
 
     /**
-     * Divert `#NOTIF` cards out of the reply stream. Returns the text that remains for the
-     * console/capture, or null if the payload was nothing but cards.
-     *
-     * This MUST run before [captureConsume] and before [updateAuthFromReply]:
-     *
-     *  1. **Before the capture.** A capture only *starts* on a fragment beginning with '{',
-     *     so a card can never hijack a pending reply — but once a capture buffer is non-empty
-     *     it appends whatever arrives. Note the real exposure is *between* messages, not
-     *     within one: the device holds its tx mutex for a whole framed message and sends
-     *     cards non-blocking, so a card arriving mid-message is dropped rather than spliced
-     *     in. But a large reply is emitted as several separate sends and the capture buffer
-     *     spans all of them, so a card landing in that gap would corrupt the reply. Do not
-     *     "optimise away" this check on the reasoning that the device's mutex already covers
-     *     it — it does not.
-     *  2. **Before the auth sniffer.** [updateAuthFromReply] substring-matches
-     *     "Login successful" / "Logged out", and a card body carries device-supplied text
-     *     (peer names, SSIDs, file names). A card saying so must not flip our auth state.
-     *
-     * The classification itself lives in [DeviceNotification.split] so it can be unit-tested
-     * without a BLE stack; this method is only its side effects.
+     * Send [command] and capture its reply off-console under [tag] (see
+     * [ConsoleCore.sendCaptured]); works on either link.
      */
-    private fun interceptNotifications(text: String): String? {
-        val split = DeviceNotification.split(text)
-        // A `#NOTIF` line we couldn't parse stays in the remainder on purpose: it reaches the
-        // console as raw text, so a card the app can't read is visible in a saved log rather
-        // than vanishing into a counter nobody looks at.
-        if (split.cards.isEmpty()) return text
-        split.cards.forEach { _notifications.tryEmit(it) }
+    fun sendCaptured(command: String, tag: String, timeoutMs: Long = ConsoleCore.CAPTURE_TIMEOUT_MS) =
+        core.sendCaptured(command, tag, timeoutMs)
 
-        // A frame carrying only cards did not answer a command. Put back the watchdog that this
-        // frame's onAnyReply() just cleared; if the frame also carried reply text, that text
-        // *is* an answer and the clear stands.
-        if (split.remainder.isBlank()) {
-            restoreWatchdogAfterCard()
-            return null
-        }
-        return split.remainder
-    }
+    /** Send a checked command and get its verdict (see [ConsoleCore.sendForVerdict]); either link. */
+    fun sendForVerdict(
+        command: String,
+        timeoutMs: Long = ConsoleCore.VERDICT_TIMEOUT_MS,
+        json: Boolean = false,
+        onReply: (CommandVerdict) -> Unit,
+    ) = core.sendForVerdict(command, timeoutMs, json, onReply)
 
-    // --- Off-console capture (Status / Device pages) --------------------------------
-    //
-    // Some commands (e.g. `status json`) return a machine-readable reply that should NOT
-    // spam the console. While a capture is armed, inbound reply text is diverted into a
-    // buffer instead of the console. The firmware has no end-of-reply marker, so the buffer
-    // is delivered the moment it forms a complete, balanced top-level JSON object — or, if a
-    // reply stalls/never arrives, after [CAPTURE_TIMEOUT_MS]. (We deliberately do NOT flush a
-    // partial object on a short idle window: a fragment gap under BLE congestion would then
-    // truncate a valid reply and free the slot for the next capture to mis-claim its tail.)
-
-    @Volatile private var captureTag: String? = null
-    private val captureLock = Any()
-    private val captureBuf = StringBuilder()
-    private val pendingCaptures = ArrayDeque<CaptureReq>() // guarded by captureLock
-
-    private data class CaptureReq(val command: String, val tag: String, val timeoutMs: Long)
-
-    private val captureQuietFlush = Runnable { finishCapture(timedOut = false) }
-    private val captureTimeout = Runnable { finishCapture(timedOut = true) }
-
-    /**
-     * Send [command] and capture its reply off-console under [tag]; the assembled text is
-     * delivered once on [captures]. Captures are serialised — if one is in flight, this one
-     * queues behind it so each reply maps to the right tag (e.g. a `status json` poll and a
-     * `devices json` request can't clobber each other's buffer).
-     */
-    fun sendCaptured(command: String, tag: String, timeoutMs: Long = CAPTURE_TIMEOUT_MS) {
-        if (_state.value !is ConnectionState.Ready) {
-            _captures.tryEmit(Capture(tag, "", timedOut = true))
-            return
-        }
-        val startNow = synchronized(captureLock) {
-            if (captureTag != null) {
-                pendingCaptures.addLast(CaptureReq(command, tag, timeoutMs)); false
-            } else {
-                // Claim the slot HERE, under the same lock as the check that
-                // decided it was free. Assigning captureTag after the block --
-                // even @Volatile -- is check-then-act, not mutual exclusion:
-                // two threads both read null, both start, and the second
-                // overwrites the first's tag. The first command's reply is then
-                // delivered under the second's tag and the first caller waits
-                // forever. Observed 2026-08-30: an `otastatus json` from the OTA
-                // screen re-entering composition started in the SAME millisecond
-                // as the transfer loop's `otawrite status`, and the write reply
-                // was handed to the status handler, stalling a 4 MB upload.
-                claimCaptureLocked(tag)
-                true
-            }
-        }
-        if (startNow) startCapture(command, tag, timeoutMs)
-    }
-
-    /** Arm [tag] as the active capture. MUST be called while holding [captureLock]. */
-    private fun claimCaptureLocked(tag: String) {
-        captureTag = tag
-        captureBuf.setLength(0)
-    }
-
-    /** Sends a command whose slot the caller has ALREADY claimed via [claimCaptureLocked]. */
-    private fun startCapture(command: String, tag: String, timeoutMs: Long) {
-        handler.removeCallbacks(captureTimeout)
-        handler.postDelayed(captureTimeout, timeoutMs.coerceIn(CAPTURE_TIMEOUT_MS, MAX_CAPTURE_TIMEOUT_MS))
-        android.util.Log.d("HW1CAP", "start tag=$tag cmd='${command.take(40)}'")
-        sendCommand(command, watch = false)
-    }
-
-    /**
-     * Divert reply text into the active capture. Returns true if it was consumed (and so must
-     * NOT reach the console).
-     *
-     * A capture only claims the JSON document it's waiting for: the first claimed fragment must
-     * start with '{'. Any other line arriving while a capture is armed — a `Login successful`,
-     * an `Authentication required`, an unsolicited broadcast — is NOT swallowed; it falls
-     * through to the console and normal auth handling. This keeps the off-console capture from
-     * ever eating a reply that isn't its target (notably the login reply).
-     */
-    private fun captureConsume(text: String): Boolean {
-        if (captureTag == null) return false
-        val claimed = synchronized(captureLock) {
-            if (captureBuf.isEmpty() && !text.trimStart().startsWith("{")) {
-                return@synchronized false // not the JSON we're waiting for — let it through
-            }
-            captureBuf.append(text)
-            if (!text.endsWith("\n")) captureBuf.append('\n')
-            true
-        }
-        if (!claimed) {
-            android.util.Log.d("HW1CAP", "noclaim tag=$captureTag text='${text.take(40)}'")
-            return false
-        }
-        android.util.Log.d("HW1CAP", "claim tag=$captureTag text='${text.take(40)}'")
-        // Flush ONLY when the captured buffer is a COMPLETE top-level JSON object (balanced braces).
-        // A capture is only ever started by a fragment beginning with '{' (see above), so every
-        // capture is JSON — there is no non-JSON reply that needs a quiet-window flush. We therefore
-        // do NOT flush a partial object on a short quiet timer: a large reply (e.g. a multi-record
-        // `espnowmessages` page) arrives as many fragments, and on a busy link the gap between two of
-        // them routinely exceeds any short window. Flushing then delivered a TRUNCATED page (dropping
-        // records / advancing the cursor wrong → inconsistent loading) AND freed the capture slot
-        // early, so the late fragments got cross-claimed by the next capture. Instead we hold the slot
-        // until the object balances here, or until the hard CAPTURE_TIMEOUT_MS fires (genuine stall).
-        handler.removeCallbacks(captureQuietFlush)
-        val complete = synchronized(captureLock) { jsonComplete(captureBuf) }
-        if (complete) handler.post(captureQuietFlush)
-        return true
-    }
-
-    /** True once [sb] holds a complete, balanced top-level JSON value (braces/brackets matched,
-     *  not inside a string). Tolerates `{`/`}` appearing inside string values. */
-    private fun jsonComplete(sb: CharSequence): Boolean {
-        var depth = 0
-        var opened = false
-        var inStr = false
-        var esc = false
-        for (c in sb) {
-            if (inStr) {
-                when {
-                    esc -> esc = false
-                    c == '\\' -> esc = true
-                    c == '"' -> inStr = false
-                }
-            } else {
-                when (c) {
-                    '"' -> inStr = true
-                    '{', '[' -> { depth++; opened = true }
-                    '}', ']' -> depth--
-                }
-            }
-        }
-        return opened && depth == 0 && !inStr
-    }
-
-    private fun finishCapture(timedOut: Boolean) {
-        handler.removeCallbacks(captureQuietFlush)
-        handler.removeCallbacks(captureTimeout)
-        val tag = captureTag ?: return
-        val text = synchronized(captureLock) {
-            captureTag = null
-            captureBuf.toString().also { captureBuf.setLength(0) }
-        }.trim()
-        android.util.Log.d("HW1CAP", "finish tag=$tag timedOut=$timedOut len=${text.length} '${text.take(50)}'")
-        _captures.tryEmit(Capture(tag, text, timedOut = timedOut && text.isEmpty()))
-        // Kick off the next queued capture, if any. Popping and claiming must be
-        // ONE critical section: releasing above and claiming here in two steps
-        // reopens the same race against a concurrent sendCaptured.
-        val next = synchronized(captureLock) {
-            pendingCaptures.removeFirstOrNull()?.also { claimCaptureLocked(it.tag) }
-        }
-        if (next != null) startCapture(next.command, next.tag, next.timeoutMs)
-    }
-
-    private fun cancelCapture() {
-        handler.removeCallbacks(captureQuietFlush)
-        handler.removeCallbacks(captureTimeout)
-        val armed = captureTag
-        val queued = synchronized(captureLock) {
-            captureTag = null
-            captureBuf.setLength(0)
-            pendingCaptures.toList().also { pendingCaptures.clear() }
-        }
-        // Deliver a timed-out Capture for the armed tag and every queued request instead of
-        // dropping them silently — multi-step consumers (the windowed fileread loops, busy
-        // flags) unwind through their existing timeout paths rather than wedging until app kill.
-        armed?.let { _captures.tryEmit(Capture(it, "", timedOut = true)) }
-        queued.forEach { _captures.tryEmit(Capture(it.tag, "", timedOut = true)) }
-    }
-
-    private fun updateAuthFromReply(text: String) {
-        when {
-            text.contains("Login successful") -> _authenticated.value = true
-            text.contains("Authentication required") -> _authenticated.value = false
-            text.contains("Logged out", ignoreCase = true) -> _authenticated.value = false
-        }
-    }
+    /** Forget the last sign-in notice once the UI has shown it. */
+    fun clearAuthNotice() = core.clearAuthNotice()
 
     private fun handleRead(characteristic: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
         if (status != BluetoothGatt.GATT_SUCCESS) return
         val text = value.toString(Charsets.UTF_8).trim()
         if (text.isEmpty()) return
         when (characteristic.uuid) {
-            BleConstants.STATUS_CHAR -> emitInfo("status: $text")
             BleConstants.FIRMWARE_CHAR -> {
                 emitInfo("firmware: $text")
                 _deviceInfo.value = _deviceInfo.value?.copy(firmware = text)
@@ -927,7 +882,7 @@ class BleManager(context: Context) {
         opInFlight = true
         val ok = when (op) {
             is GattOp.WriteRequest -> requestChar?.let {
-                addTx(op.bytes.size)
+                core.addTx(op.bytes.size)
                 writeCharacteristicCompat(g, it, op.bytes)
             } ?: false
             is GattOp.ReadChar -> g.readCharacteristic(op.characteristic)
@@ -939,165 +894,88 @@ class BleManager(context: Context) {
         }
     }
 
-    /** Send a free-text CLI command (encrypted as a DATA frame when the channel is up). */
     /**
-     * Max plaintext bytes a single command may occupy in one secure frame. File-write base64
-     * chunks must be sized so the whole `filewrite …` line stays under this (no reassembly on
-     * the REQUEST side). Mirrors the cap enforced in [sendCommand].
+     * Max bytes a single command (without its `@<id> ` request prefix) may occupy. File-write
+     * base64 chunks must be sized so the whole `filewrite …` line stays under this (no
+     * reassembly on the REQUEST side). The device reads the prefix into its 511-byte line
+     * (BLE_Server.cpp), so the room is the line limit — one secure frame's plaintext on the
+     * direct link ([directLineCapacity]), the stream's COMMAND limit on the phone link (INFO
+     * `line`, 511) — less the longest prefix the request layer writes.
      */
-    fun secureCommandCapacity(): Int = (negotiatedMtu - 28).coerceIn(40, 480)
+    fun secureCommandCapacity(): Int =
+        (if (linkMode) link.commandCapacity else directLineCapacity()) - ConsoleCore.REQUEST_PREFIX_MAX
+
+    /**
+     * The longest request line on the direct link: the device's 511-byte line, and with the
+     * secure channel up also one DATA frame's plaintext (a write of MTU − 3 bytes carries the
+     * type, an 8-byte counter and a 16-byte tag: MTU − 28; no reassembly on the REQUEST side).
+     */
+    private fun directLineCapacity(): Int =
+        if (channel != null && secureEstablished) (negotiatedMtu - 28).coerceIn(20, BleConstants.MAX_COMMAND_BYTES)
+        else BleConstants.MAX_COMMAND_BYTES
 
     /** Maximum raw OTA bytes that fit beside the OTA binary header in one
-     * encrypted GATT write at the negotiated MTU. */
-    fun otaChunkCapacity(): Int = (secureCommandCapacity() - OtaBleWire.HEADER_SIZE).coerceAtLeast(1)
+     * encrypted GATT write at the negotiated MTU, or in one BINARY record of the phone link
+     * (INFO `bin` 489 less the 12-byte head: the firmware's kBleUploadChunkMax, 477). */
+    fun otaChunkCapacity(): Int =
+        if (linkMode) link.otaChunkCapacity
+        else ((negotiatedMtu - 28).coerceIn(40, 480) - OtaBleWire.HEADER_SIZE).coerceAtLeast(1)
 
     /** Queue one byte-exact OTA payload frame. No command watchdog/reply is
      * armed; the caller batches frames and follows them with `otawrite status`,
-     * whose explicit offset is the durable checkpoint. */
+     * whose explicit offset is the durable checkpoint. On the phone link the frame
+     * and that checkpoint share one ordered queue that waits for the device's credit. */
     fun sendOtaChunk(offset: Long, payload: ByteArray): Boolean {
+        if (linkMode) return link.open && link.writeOta(offset, payload)
         if (_state.value !is ConnectionState.Ready || !secureEstablished || !hasConnectPermission()) {
             return false
         }
         if (payload.isEmpty() || payload.size > otaChunkCapacity()) return false
         val ch = channel ?: return false
         val plaintext = OtaBleWire.encodeChunk(offset, payload)
-        val frame = runCatching { ch.encrypt(plaintext) }.getOrNull() ?: return false
+        // Seal and queue under the op lock: the counter is taken at the seal, so the frames must
+        // reach the queue in counter order (the device drops a frame whose counter is not above
+        // the last one) and two writers must never share a counter.
+        val queued = synchronized(opLock) {
+            val frame = runCatching { ch.encrypt(plaintext) }.getOrNull() ?: return@synchronized false
+            enqueue(GattOp.WriteRequest(frame))
+            true
+        }
+        if (!queued) return false
         // Deliberately write-WITH-response. WriteNoResponse was tried and is
         // strictly worse here: it wedged the GATT queue on the very first burst
         // (0 bytes accepted, ~32 s stall) — and the secure channel drops any
         // frame whose counter is not strictly increasing, so it cannot tolerate
         // the reordering an unacknowledged write permits.
-        enqueue(GattOp.WriteRequest(frame))
         noteActivity()
         return true
     }
 
-    fun sendCommand(command: String) = sendCommand(command, watch = true)
+    /** Send a free-text CLI command (encrypted as a DATA frame when the channel is up). */
+    fun sendCommand(command: String) = core.sendCommand(command)
 
-    /**
-     * @param watch when true, arm the silent-device watchdog for this command (see
-     * [armCommandWatchdog]). Captured requests pass false — the page that issued them does
-     * its own no-response handling.
-     */
-    private fun sendCommand(command: String, watch: Boolean) {
-        if (_state.value !is ConnectionState.Ready) {
-            emitError("Not connected.")
-            return
-        }
+    /** The direct link's write of one command line (the core has checked Ready). */
+    private fun writeDirect(command: String): Boolean {
         if (!hasConnectPermission()) {
             emitError("BLUETOOTH_CONNECT permission not granted.")
-            return
+            return false
         }
+        // The request layer has sized the line to [directLineCapacity]; this is the last guard.
         val bytes = command.toByteArray(Charsets.UTF_8)
+        val max = directLineCapacity()
+        if (bytes.size > max) {
+            emitError("Command too long (${bytes.size} > $max bytes).")
+            return false
+        }
         val ch = channel
         if (ch != null && secureEstablished) {
-            val maxPlain = (negotiatedMtu - 28).coerceAtLeast(20)
-            if (bytes.size > maxPlain) {
-                emitError("Command too long for one secure frame (${bytes.size} > $maxPlain bytes).")
-                return
-            }
-            enqueue(GattOp.WriteRequest(ch.encrypt(bytes)))
+            // Seal and queue as one step (see [sendOtaChunk]).
+            synchronized(opLock) { enqueue(GattOp.WriteRequest(ch.encrypt(bytes))) }
         } else {
-            if (bytes.size > BleConstants.MAX_COMMAND_BYTES) {
-                emitError("Command too long (${bytes.size} > ${BleConstants.MAX_COMMAND_BYTES} bytes).")
-                return
-            }
             enqueue(GattOp.WriteRequest(bytes))
         }
-        if (watch) armCommandWatchdog(command)
         noteActivity() // a write (command or poll) keeps the session alive
-    }
-
-    // --- Silent-device watchdog -----------------------------------------------------
-    //
-    // The firmware replies to every command. A *successful* BLE write that gets no reply is
-    // therefore a strong sign the device couldn't act on it — most often a secure-channel
-    // mismatch (its secret unset / different, or it requires a channel and we're plaintext).
-    // At the BLE layer nothing failed, so without this the app just sits there silently.
-
-    private var lastSentWasLogin = false
-    private var silentStrikes = 0
-    private var silenceAlerted = false
-    private var watchdogArmed = false
-    private val commandWatchdog = Runnable { watchdogArmed = false; onCommandSilence() }
-
-    /** Watchdog state as it stood just before the current inbound frame cleared it, so a
-     *  frame that turns out to be nothing but notification cards can put it back. */
-    private data class WatchdogState(val armed: Boolean, val strikes: Int, val alerted: Boolean)
-    private var preFrameWatchdog = WatchdogState(false, 0, false)
-
-    private fun armCommandWatchdog(command: String) {
-        lastSentWasLogin = command.trimStart().startsWith("login ", ignoreCase = true)
-        watchdogArmed = true
-        handler.removeCallbacks(commandWatchdog)
-        handler.postDelayed(commandWatchdog, COMMAND_SILENCE_MS)
-    }
-
-    /** Any inbound notification proves the device is responding — clear the watchdog. */
-    private fun onAnyReply() {
-        preFrameWatchdog = WatchdogState(watchdogArmed, silentStrikes, silenceAlerted)
-        handler.removeCallbacks(commandWatchdog)
-        watchdogArmed = false
-        silentStrikes = 0
-        silenceAlerted = false
-    }
-
-    /**
-     * Undo [onAnyReply] for a frame that carried only notification cards.
-     *
-     * A card is unsolicited — it is not an answer to anything. But [onAnyReply] runs per
-     * inbound *frame*, and in secure mode that is before decryption, so a card cannot be
-     * excluded upstream. Without this, a device that accepts commands, stops replying, but
-     * keeps pushing cards would never trip the silent-device alert.
-     *
-     * The restored deadline is a full [COMMAND_SILENCE_MS] from now rather than the original
-     * one (the pending post is already cancelled by the time we get here), so a steady card
-     * stream can still stretch the alert out. That is a far smaller hole than cancelling it.
-     */
-    private fun restoreWatchdogAfterCard() {
-        val prev = preFrameWatchdog
-        silentStrikes = prev.strikes
-        silenceAlerted = prev.alerted
-        if (!prev.armed) return
-        watchdogArmed = true
-        handler.removeCallbacks(commandWatchdog)
-        handler.postDelayed(commandWatchdog, COMMAND_SILENCE_MS)
-    }
-
-    private fun onCommandSilence() {
-        // Login always replies, so one silent login is enough; other commands need two.
-        val strikesNeeded = if (lastSentWasLogin) 1 else 2
-        silentStrikes++
-        if (silentStrikes >= strikesNeeded && !silenceAlerted) {
-            silenceAlerted = true
-            emitSilenceAlert(lastSentWasLogin)
-        }
-    }
-
-    private fun emitSilenceAlert(login: Boolean) {
-        val base = if (login) {
-            "No response to login — the device received it but didn't reply."
-        } else {
-            "The device isn't responding — it received your command but didn't reply."
-        }
-        val hint = if (secureEstablished) {
-            " The secure channel is on; the device's secret may not match this phone's " +
-                "passphrase (Settings → Secure channel)."
-        } else {
-            " If the device requires a secure channel, set its passphrase in " +
-                "Settings → Secure channel."
-        }
-        emitError("⚠ $base$hint")
-    }
-
-    /** Read the STATUS characteristic (JSON snapshot — plaintext, outside the channel). */
-    fun readStatus() {
-        val char = statusChar
-        if (char == null || _state.value !is ConnectionState.Ready) {
-            emitError("Not connected.")
-            return
-        }
-        enqueue(GattOp.ReadChar(char))
+        return true
     }
 
     private fun requestDeviceInfo() {
@@ -1139,8 +1017,9 @@ class BleManager(context: Context) {
     // [IDLE_DISCONNECT_MS] with no traffic. Every write — a user command or a live-page poll —
     // resets the timer, so an actively-used session never trips it, while a backgrounded or
     // forgotten-idle one (polling stopped → no writes) does. Reconnect with RECONNECT.
+    // Direct link only: the phone link belongs to its own service, which keeps it up anyway.
     private val idleDisconnect = Runnable {
-        if (_state.value is ConnectionState.Ready) {
+        if (!linkMode && _state.value is ConnectionState.Ready) {
             emitInfo(
                 "Disconnected after ${IDLE_DISCONNECT_MS / 60_000} min idle (Bluetooth power " +
                     "saver). Tap RECONNECT to resume.",
@@ -1160,24 +1039,17 @@ class BleManager(context: Context) {
         cancelHandshakeTimeout()
         awaitingPsk = false
         handler.removeCallbacks(pskWaitTimeout)
-        cancelCapture()
-        handler.removeCallbacks(commandWatchdog)
-        watchdogArmed = false
-        preFrameWatchdog = WatchdogState(false, 0, false)
-        silentStrikes = 0
-        silenceAlerted = false
-        handler.removeCallbacks(idleFlush)
+        // Requests, the watchdog and partial lines end with the link.
+        if (!linkMode) core.reset()
         channel = null
         secureEstablished = false
-        clearBinaryBody()  // don't let a half-received binary body survive into the next connection
-        synchronized(rxLock) { rxBuffer.clear() }
+        rehandshakeSpent = false
         synchronized(opLock) { opQueue.clear(); opInFlight = false }
         if (hasConnectPermission()) gatt?.close()
         gatt = null
         requestChar = null
         responseChar = null
-        statusChar = null
-        _deviceInfo.value = null
+        if (!linkMode) _deviceInfo.value = null
     }
 
     private fun fail(reason: String) {
@@ -1187,8 +1059,8 @@ class BleManager(context: Context) {
         if (hasConnectPermission()) gatt?.disconnect()
     }
 
-    private fun emitInfo(text: String) = _messages.tryEmit(BleMessage(text, BleMessage.Kind.INFO)).let {}
-    private fun emitError(text: String) = _messages.tryEmit(BleMessage(text, BleMessage.Kind.ERROR)).let {}
+    private fun emitInfo(text: String) = core.emitInfo(text)
+    private fun emitError(text: String) = core.emitError(text)
 
     private fun hasPermission(permission: String): Boolean =
         ContextCompat.checkSelfPermission(appContext, permission) == PackageManager.PERMISSION_GRANTED
@@ -1204,13 +1076,14 @@ class BleManager(context: Context) {
     companion object {
         private const val HANDSHAKE_TIMEOUT_MS = 6_000L
         private const val PSK_WAIT_TIMEOUT_MS = 6_000L
-        private const val IDLE_FLUSH_MS = 250L
-        private const val CAPTURE_TIMEOUT_MS = 5_000L
-        private const val MAX_CAPTURE_TIMEOUT_MS = 60_000L
-        private const val COMMAND_SILENCE_MS = 3_500L
         private const val IDLE_DISCONNECT_MS = 30 * 60 * 1000L // power-safety: drop an idle link
         private const val MAX_AUTO_RECONNECT = 3
         private const val AUTO_RECONNECT_BASE_MS = 1500L
+        /** SC REJECT 0x04 or a HELLO_ACK of another version: never a passphrase problem. */
+        const val VERSION_MISMATCH =
+            "The app and firmware speak different console channel versions; update the app or the firmware."
+        /** How the device is named while the console runs on the phone link (it sends no name). */
+        const val LINK_NAME = "HardwareOne"
 
         fun requiredPermissions(): Array<String> =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -1220,3 +1093,6 @@ class BleManager(context: Context) {
             }
     }
 }
+
+/** The link the app console runs on. */
+enum class ConsoleTransport { DIRECT, PHONE_LINK }

@@ -24,17 +24,21 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.unit.dp
 import com.hardwareone.console.ble.EspNowDeviceInfo
 import com.hardwareone.console.ble.EspNowEnc
+import com.hardwareone.console.ble.EspNowMeshDevices
 import com.hardwareone.console.ble.EspNowMeshRole
 import com.hardwareone.console.ble.EspNowMeshStatus
 import com.hardwareone.console.ble.EspNowMode
 import com.hardwareone.console.ble.EspNowPaired
+import com.hardwareone.console.ble.EspNowPeerState
+import com.hardwareone.console.ble.isEspNowNotRunning
 import com.hardwareone.console.ui.theme.LocalHwColors
 
 /**
- * ESP-NOW page (Phase 1: read-only). Shows the device's ESP-NOW config + encryption + mesh role,
- * its own identity, the paired-device list, and live mesh peers / discovered devices. All driven
- * by the `... json` reader commands; control (enable, pair, set role, …) comes in a later phase.
- * Every block is presence-gated — absent/error replies just don't render their card.
+ * ESP-NOW page. Shows the device's ESP-NOW config + encryption + mesh role, its own identity, the
+ * paired-device list with each peer's state, and live mesh peers / discovered devices. All driven
+ * by the `... json` reader commands. Every block is presence-gated — absent/error replies just
+ * don't render their card. While ESP-NOW is stopped the readers answer "not initialized"; the page
+ * says so and offers the start instead of showing empty cards.
  */
 @Composable
 fun EspNowScreen(
@@ -45,13 +49,18 @@ fun EspNowScreen(
     deviceInfo: EspNowDeviceInfo?,
     paired: EspNowPaired?,
     mesh: EspNowMeshStatus?,
+    devices: EspNowMeshDevices?,
     loading: Boolean,
+    /** The device refused this account the ESP-NOW state reads (mode, encryption, mesh role). */
+    needsAdmin: Boolean = false,
     onRefresh: () -> Unit,
+    onStart: () -> Unit,
     onOpenDevice: (mac: String, name: String) -> Unit,
     onOpenConfig: () -> Unit,
     onOpenBond: () -> Unit,
 ) {
     val hw = LocalHwColors.current
+    val notRunning = isEspNowNotRunning(enc?.error) || isEspNowNotRunning(paired?.error)
     Box(modifier = Modifier.fillMaxSize().background(Brush.linearGradient(hw.gradient))) {
         Box(modifier = Modifier.fillMaxSize().systemBarsPadding(), contentAlignment = Alignment.TopCenter) {
             Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
@@ -62,15 +71,31 @@ fun EspNowScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     // Status: mode + encryption + mesh role.
+                    if (notRunning) {
+                        SectionCard("ESP-NOW is not running") {
+                            Text(
+                                if (deviceInfo?.error == null && deviceInfo?.deviceNameSet == false) {
+                                    "Set a device name first (This device ▸ Name): ESP-NOW does not start without one."
+                                } else {
+                                    "Start it to see paired devices and the mesh."
+                                },
+                                color = hw.muted, style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            PrimaryButton(onClick = onStart, enabled = !loading, text = "Start ESP-NOW")
+                        }
+                    }
                     SectionCard("ESP-NOW") {
+                        // Those reads are admin-only: no false "Running: no" for anyone else.
+                        if (needsAdmin) InfoRow("Running", "Needs an admin account")
                         mode?.let { m ->
                             if (m.error != null) {
                                 InfoRow("Status", m.error)
                             } else {
-                                // "Enabled" = live running state (espnowencstatus.running), NOT
-                                // espnowmode.enabled (the persistent boot setting), which reads false
-                                // when ESP-NOW was started at runtime. Matches the Configure page.
-                                InfoRow("Enabled", yn(enc?.running == true))
+                                // "Running" = live state (espnowencstatus.running). espnowmode.enabled
+                                // is the start-at-boot setting since firmware 1.0.
+                                InfoRow("Running", yn(enc?.running == true))
+                                InfoRow("Starts at boot", yn(m.enabled))
                                 if (m.mode.isNotEmpty()) InfoRow("Mode", m.mode)
                             }
                         }
@@ -118,7 +143,7 @@ fun EspNowScreen(
                     }
 
                     // Paired devices — tap a row to open its message feed.
-                    paired?.let { p ->
+                    paired?.takeIf { !notRunning }?.let { p ->
                         SectionCard("Paired devices (${p.devices.size})") {
                             when {
                                 p.error != null -> InfoRow("Status", p.error)
@@ -139,9 +164,13 @@ fun EspNowScreen(
                                                 color = hw.onGradient,
                                                 style = MaterialTheme.typography.bodyLarge,
                                             )
+                                            // The peer's state: meshstatus first (it has the link),
+                                            // else the metadata cache's.
+                                            val state = mesh?.peers?.firstOrNull { it.mac.equals(d.mac, ignoreCase = true) }?.state
+                                                ?: devices?.devices?.firstOrNull { it.mac.equals(d.mac, ignoreCase = true) }?.state
                                             Text(
-                                                d.mac + if (d.encrypted) "  🔒" else "",
-                                                color = hw.muted,
+                                                d.mac + (state?.let { "  · ${it.label}" } ?: ""),
+                                                color = if (state == EspNowPeerState.ONLINE) hw.onGradient else hw.muted,
                                                 style = MaterialTheme.typography.labelSmall,
                                             )
                                         }
@@ -155,20 +184,31 @@ fun EspNowScreen(
                     // Live mesh peers + discovered (only render when there's something to show).
                     mesh?.let { ms ->
                         if (ms.error == null) {
-                            if (ms.peers.isNotEmpty()) {
-                                SectionCard("Mesh peers (${ms.peers.size})") {
+                            if (ms.peers.isNotEmpty() || ms.peersNotShown > 0) {
+                                SectionCard("Mesh peers (${ms.peers.size + ms.peersNotShown})") {
                                     ms.peers.forEach { peer ->
-                                        InfoRow(
-                                            peer.name.ifEmpty { peer.mac },
-                                            (if (peer.alive) "online" else "offline") + " · ${peer.secondsSinceHeartbeat}s",
-                                        )
+                                        // online = two-way + session (commands work); connecting =
+                                        // heard but one-way or no session yet; offline = not heard.
+                                        val detail = buildString {
+                                            append(peer.state.label)
+                                            if (peer.state == EspNowPeerState.CONNECTING && peer.link == "oneWay") append(" (one-way)")
+                                            if (peer.state != EspNowPeerState.OFFLINE && peer.peerHeardRssi != 0) append(" · ${peer.peerHeardRssi} dBm")
+                                            if (peer.heartbeatCount > 0) append(" · ${peer.secondsSinceHeartbeat}s")
+                                        }
+                                        InfoRow(peer.name.ifEmpty { peer.mac }, detail)
+                                    }
+                                    if (ms.peersNotShown > 0) {
+                                        Text("${ms.peersNotShown} more not shown (the reply was full).", color = hw.muted, style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
                             }
-                            if (ms.unpaired.isNotEmpty()) {
-                                SectionCard("Discovered (${ms.unpaired.size})") {
+                            if (ms.unpaired.isNotEmpty() || ms.unpairedNotShown > 0) {
+                                SectionCard("Discovered (${ms.unpaired.size + ms.unpairedNotShown})") {
                                     ms.unpaired.forEach { u ->
                                         InfoRow(u.name.ifEmpty { u.mac }, "${u.rssi} dBm · ${u.secondsSinceLastSeen}s")
+                                    }
+                                    if (ms.unpairedNotShown > 0) {
+                                        Text("${ms.unpairedNotShown} more not shown (the reply was full).", color = hw.muted, style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
                             }

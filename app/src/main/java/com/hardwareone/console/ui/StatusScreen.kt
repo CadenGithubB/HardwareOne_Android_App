@@ -138,7 +138,8 @@ private fun StatusBody(
     // The app↔device BLE link (app-side: connection properties + this session's traffic).
     deviceInfo?.let {
         SectionCard("BLE link") {
-            InfoRow("Address", it.address)
+            InfoRow("Link", if (it.viaLink) "phone link (console stream)" else "direct")
+            if (it.address.isNotEmpty()) InfoRow("Address", it.address)
             if (it.mtu > 0) InfoRow("MTU", it.mtu.toString())
             InfoRow("Secure", if (it.secure) "yes" else "no")
             InfoRow("RX", bytesLabel(traffic.rxBytes))
@@ -157,7 +158,10 @@ private fun StatusBody(
                 if (it.psramTotalKb > 0) InfoRow("PSRAM free", "${it.psramFreeKb} / ${it.psramTotalKb} KB")
             }
             s.storage?.let {
-                InfoRow("Flash used", "${it.usedKb} / ${it.totalKb} KB (${it.freeKb} free)")
+                InfoRow(
+                    "Flash used",
+                    if (it.available) "${it.usedKb} / ${it.totalKb} KB (${it.freeKb} free)" else "unavailable",
+                )
                 // `storage.sd` is omitted by firmware unless an SD card is mounted — render only then.
                 it.sd?.let { sd -> InfoRow("SD used", "${sd.usedMb} / ${sd.totalMb} MB (${sd.freeMb} free)") }
             }
@@ -197,7 +201,7 @@ private fun StatusBody(
             // `enabled` is the persistent boot setting (gSettings.espnowenabled), NOT the live state —
             // call it "Auto-start" so it doesn't read as a bug next to "Running" when ESP-NOW was
             // started at runtime without being saved as the boot default.
-            InfoRow("Auto-start", yn(it.enabled))
+            InfoRow("Start at boot", yn(it.enabled))
             InfoRow("Running", yn(it.running))
             if (it.deviceName.isNotEmpty()) InfoRow("Name", it.deviceName)
             InfoRow("Mesh", yn(it.mesh))
@@ -217,7 +221,8 @@ private fun StatusBody(
     }
     c.mqtt?.let {
         SectionCard("MQTT") {
-            InfoRow("Enabled", yn(it.enabled))
+            // `enabled` is the start-at-boot setting; `connected` is the live state.
+            InfoRow("Start at boot", yn(it.enabled))
             InfoRow("Connected", yn(it.connected))
             if (it.host.isNotEmpty()) InfoRow("Host", it.host)
         }

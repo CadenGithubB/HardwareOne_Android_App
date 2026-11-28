@@ -79,15 +79,27 @@ data class OtaBundle(
     val layout: String,
     val version: String,
     val minUpdaterVersion: String,
-    val dataSchema: Long,
+    /** The stored-data schema range the image can read (the device refuses one outside it). */
+    val minDataSchema: Int,
+    val maxDataSchema: Int,
+    val minReaderVersion: Int,
     val imageSha256: String,
     val publicKeyFingerprint: String,
+    /** The signing key's id: the first 16 lowercase hex of SHA-256 over its DER SubjectPublicKeyInfo. */
+    val keyId: String,
 ) {
     val imageSize: Int get() = firmware.size
 
     companion object {
         const val FORMAT = "hardwareone-ota-bundle"
         const val FORMAT_VERSION = 1
+        /**
+         * This reader's number for the signed payload (HW1_OTA_MANIFEST_READER_VERSION): a payload
+         * whose minReaderVersion is higher needs a newer app and firmware.
+         */
+        const val MANIFEST_READER_VERSION = 1
+        private const val MANIFEST_FORMAT_VERSION = 1
+        private const val KEY_ID_LENGTH = 16
         // Absolute parser guard only -- it bounds a ZIP member before identity
         // is known. It is NOT a "does this fit ota_0" check: 0x5A0000 is the
         // literal the firmware itself deleted on 2026-08-16 for being wrong in
@@ -153,16 +165,28 @@ data class OtaBundle(
                     metadata.optString("publicKey") == "public-key.pem"
             ) { "OTA bundle member map is invalid." }
 
+            // The envelope as the device reads it (System_OTA.cpp, tools/ota/make_manifest.py
+            // parse_envelope): the required keys are checked and any other key is ignored.
             val manifestRaw = entries.getValue("manifest.json")
             val envelope = JSONObject(manifestRaw.toString(Charsets.UTF_8))
             require(envelope.optString("format") == "hardwareone-ota-envelope") {
                 "Unsupported OTA manifest envelope."
             }
-            require(envelope.optInt("formatVersion") == 1) { "Unsupported OTA manifest version." }
+            val formatVersion = envelope.optInt("formatVersion", 0)
+            require(formatVersion >= 1) { "Unsupported OTA manifest version." }
+            require(formatVersion <= MANIFEST_FORMAT_VERSION) {
+                "This update needs a newer app (manifest format $formatVersion)."
+            }
             val signatureObject = envelope.optJSONObject("signature")
                 ?: throw IllegalArgumentException("OTA manifest has no signature.")
             require(signatureObject.optString("algorithm") == "rsa-pss-sha256") {
-                "Unsupported OTA manifest signature algorithm."
+                "This update needs a newer app (signature ${signatureObject.optString("algorithm").take(24)})."
+            }
+            // keyId is required: the device picks its trusted key by it and refuses an envelope
+            // without one as malformed.
+            val keyId = signatureObject.optString("keyId")
+            require(keyId.length == KEY_ID_LENGTH && keyId.all { it in '0'..'9' || it in 'a'..'f' }) {
+                "OTA manifest keyId must be $KEY_ID_LENGTH lowercase hex characters."
             }
             val payload = decodeBase64(envelope.optString("payload"), "manifest payload")
             val signed = decodeBase64(signatureObject.optString("value"), "manifest signature")
@@ -171,6 +195,10 @@ data class OtaBundle(
             val fields = decodePayload(payload)
 
             val publicKeyDer = decodePem(entries.getValue("public-key.pem"))
+            val fingerprint = sha256(publicKeyDer).toHex()
+            require(fingerprint.take(KEY_ID_LENGTH) == keyId) {
+                "OTA manifest is signed with key $keyId, not the bundled public key."
+            }
             val publicKey = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(publicKeyDer))
             require((publicKey as? RSAKey)?.modulus?.bitLength() == 3072) {
                 "Bundled OTA public key is not RSA-3072."
@@ -209,7 +237,11 @@ data class OtaBundle(
             // otastatus, and authoritatively by the device itself on staging.
             require(fields.board.isNotBlank()) { "Package does not name a board." }
             require(fields.layout.isNotBlank()) { "Package does not name an OTA layout." }
-            require(fields.dataSchema == 1L) { "Unsupported firmware data schema ${fields.dataSchema}." }
+            // Which stored-data schema the device has is the device's to check (it refuses an
+            // image whose range leaves it out); the range itself must be well formed.
+            require(fields.minDataSchema >= 1 && fields.minDataSchema <= fields.maxDataSchema) {
+                "Package data-schema range ${fields.minDataSchema}..${fields.maxDataSchema} is invalid."
+            }
 
             return OtaBundle(
                 firmware = firmware,
@@ -218,9 +250,12 @@ data class OtaBundle(
                 layout = fields.layout,
                 version = fields.version,
                 minUpdaterVersion = fields.minUpdater,
-                dataSchema = fields.dataSchema,
+                minDataSchema = fields.minDataSchema,
+                maxDataSchema = fields.maxDataSchema,
+                minReaderVersion = fields.minReaderVersion,
                 imageSha256 = digest.toHex(),
-                publicKeyFingerprint = sha256(publicKeyDer).toHex(),
+                publicKeyFingerprint = fingerprint,
+                keyId = keyId,
             )
         }
 
@@ -232,18 +267,27 @@ data class OtaBundle(
             val imageSize: Long,
             val imageSha256: ByteArray,
             val minUpdater: String,
-            val dataSchema: Long,
+            val minDataSchema: Int,
+            val maxDataSchema: Int,
+            val minReaderVersion: Int,
         )
 
+        /**
+         * The 224-byte signed payload (hw1_ota_protocol.h), little-endian: … 204 u16 minDataSchema,
+         * 206 u16 maxDataSchema, 208 u16 minReaderVersion, 210..219 reserved (ignored), 220 CRC-32.
+         * A payload that needs a newer reader is refused as such, never as corrupt.
+         */
         private fun decodePayload(value: ByteArray): Payload {
-            require(value.u32le(0) == PAYLOAD_MAGIC && value.u16le(4) == 1 && value.u16le(6) == PAYLOAD_BYTES) {
+            require(value.u32le(0) == PAYLOAD_MAGIC && value.u16le(6) == PAYLOAD_BYTES) {
                 "Signed OTA payload header is invalid."
             }
-            require(value.copyOfRange(208, 220).all { it == 0.toByte() }) {
-                "Signed OTA payload reserved bytes are nonzero."
-            }
+            require(value.u16le(4) == 1) { "This update needs a newer app (signed payload format ${value.u16le(4)})." }
             val crc = CRC32().apply { update(value, 0, 220) }.value
             require(value.u32le(220) == crc) { "Signed OTA payload CRC is invalid." }
+            val minReader = value.u16le(208)
+            require(minReader <= MANIFEST_READER_VERSION) {
+                "This update needs a newer app (minReaderVersion $minReader)."
+            }
             return Payload(
                 board = value.fixedAscii(8, 24),
                 layout = value.fixedAscii(32, 24),
@@ -252,7 +296,9 @@ data class OtaBundle(
                 imageSize = value.u32le(136),
                 imageSha256 = value.copyOfRange(140, 172),
                 minUpdater = value.fixedAscii(172, 32),
-                dataSchema = value.u32le(204),
+                minDataSchema = value.u16le(204),
+                maxDataSchema = value.u16le(206),
+                minReaderVersion = minReader,
             )
         }
 
@@ -383,7 +429,6 @@ enum class OtaStep {
     IDLE,
     CHECKING_PACKAGE,
     READY,
-    SETTING_RECOVERY_PASSWORD,
     UPLOADING_FIRMWARE,
     UPLOADING_MANIFEST,
     VERIFYING_STAGED,

@@ -1,10 +1,23 @@
-# BLE relay pipe — Android side (stage 4, HW1-PIPE-v1)
+# BLE relay pipe — Android side (phone link v2 over HW1-PIPE-v1)
 
-**Status: experimental; qualified on hardware on 2026-10-17, with the gaps listed under
-[Qualification](#qualification--results-2026-10-17).** A Pixel on GrapheneOS carried a HardwareOne P4's
-relay traffic under this contract in both P4 client modes, through the phone's VPN, and recovered by
-itself from the lifecycle events below. Timings quoted elsewhere on this page are design targets
-unless the Qualification section gives a measurement.
+**Phone link v2.** The outer channel (HW1-PIPE-v1), GATT UUIDs, advertising and MTU rules are
+unchanged; the inner session is the firmware's phone link v2 (wire version byte still 1): three
+stream slots (two relay, one app console), flag bytes and a capability word in HELLO / HELLO_ACK,
+LINK_STATE both ways, error codes 16–19, the firmware 1.0 extension rules (sizes are minimums,
+must-understand bits, UNSUPPORTED for unknown ops; see [Extension rules](#extension-rules)), the pairing code from `phone pair new`, and a relay switch separate from
+starting the link. The firmware working source (`BLE_PhonePipeCore.h`,
+`BLE_PhonePipeConsoleCore.h`, `BLE_PhonePairCode.h`) and its reference phone
+(`tools/phone_link_peer/hw1peer`) are the specification; the app replays the firmware's v2
+fixtures byte for byte (see [Tests](#tests)). There is no v1 inner path any more.
+
+**Status: experimental; phone link v2 not yet tested on hardware.** The earlier stage-4 contract
+(two relay streams, no console) was qualified on hardware on 2026-10-17, with the gaps listed under
+[Qualification](#qualification--results-2026-10-17): a Pixel on GrapheneOS carried a HardwareOne
+P4's relay traffic in both P4 client modes, through the phone's VPN, and recovered by itself from
+the lifecycle events below. The outer channel, GATT surface and lifecycle handling are unchanged
+since then; the v2 inner session, the relay switch, the pairing code and the console stream have
+run only against the firmware's fixtures in unit tests. Timings quoted elsewhere on this page are
+design targets unless the Qualification section gives a measurement.
 
 The contract is the Android ↔ firmware decision record kept with the firmware project, with the
 reasoning in its Android/firmware exchange notes. The IDs in
@@ -24,8 +37,9 @@ P4 HTTP → P4 TLS → pipe frames → HW1-PIPE-v1 over BLE → this app (GATT s
   decrypts TLS, parses or rewrites HTTP, injects tokens, substitutes certificates, installs a CA or
   acts as a proxy. The P4 keeps the same URL, CA, certificate identity and token on both paths.
 - **The BLE hop has its own encryption.** Every pipe frame travels inside HW1-PIPE-v1, an app-layer
-  channel keyed by a dedicated pipe passphrase that both sides hold. There is no Bluetooth pairing,
-  no bond and no address authority: proving the passphrase is the only admission.
+  channel keyed by the link secret both sides hold: a pairing code made by the device
+  (`phone pair new`) or a passphrase of your own (`phone secret`). There is no Bluetooth pairing,
+  no bond and no address authority: proving the secret is the only admission.
 - The phone sees only the destination, byte counts and timing.
 - **The phone is the BLE peripheral**; the P4 is always the central. No hotspot, no tethering, no
   port forwarding, no VPN on the P4.
@@ -33,7 +47,9 @@ P4 HTTP → P4 TLS → pipe frames → HW1-PIPE-v1 over BLE → this app (GATT s
   never picks routes, reconnects a failed socket or replays bytes.
 - The pipe is separate from the console link and its Secure Channel v1: it shares no code, key or
   bond with it. (It replaces the hotspot-based Home AI bridge, which terminated TLS on the phone and
-  was removed in 2.7.1.)
+  was removed in 2.7.1.) The same link can carry the **app console** as stream slot 2 (see
+  [App console stream](#app-console-stream)): the app's console runs over it when the device
+  offers it, as an alternative to the direct console connection.
 
 Code: `app/src/main/java/com/hardwareone/console/pipe/`, screen `ui/PhonePipeScreen.kt`.
 
@@ -41,7 +57,8 @@ Code: `app/src/main/java/com/hardwareone/console/pipe/`, screen `ui/PhonePipeScr
 | --- | --- |
 | Pure bounded protocol/stream state (no Android, no sockets, no clocks) | `PipeSession`, `PipeWire`, `PipeTarget` |
 | HW1-PIPE-v1 initiator: handshake, DATA sealing, unsigned counters | `PipeSecureChannel` |
-| Passphrase entry rules and PSK derivation | `PipeSecret` |
+| Secret entry rules (pairing code or passphrase) and PSK derivation | `PipeSecret`, `PipePairCode` |
+| Console records (codec, validation, reassembly) and the console endpoint | `PipeRecords`, `PipeConsole` |
 | One session at a time, one notification outstanding, completion deadline, teardown, per-stream sockets, generations | `PipeEngine` |
 | VPN-bound DNS + single TCP connect | `VpnPipeConnector` (`PipeNetwork.kt`) |
 | GATT server instances, CCCD admission, advertising, instance retirement | `PipeGattServer` |
@@ -80,36 +97,47 @@ writer threads, which block only on their own socket.
 - One-time recovery setup (see "Lifecycle and recovery"): battery **Unrestricted**, GrapheneOS
   Bluetooth timeout left **off** (the default).
 
-**P4 firmware**: a stage-4 build with `ENABLE_BLE_PHONE_PIPE`, not modified by this work; flashing
-is coordinated separately. Firmware items F1, F2, F3, F5, A-1, A-3, A-4, A-5 and fixtures X1–X3 are
-agreed but not delivered.
+**P4 firmware**: a build with `ENABLE_BLE_PHONE_PIPE` speaking phone link v2 (max_streams 3 in its
+pipe HELLO). An older stage-4 build (max_streams 2) is refused (BAD_PROTOCOL, as the firmware's
+reference phone does); update the firmware. The fixtures X1, X2 (v2), X3 and X4 are the firmware's.
 
 ## Setup
 
 Nothing is learned from traffic. The phone serves exactly one relay destination and refuses an
 OPEN for anything else before DNS or TCP.
 
-1. **On the P4**, as the local admin on its serial console (never over Bluetooth): set the pipe
-   passphrase with `phonepipesecret <passphrase>`, select `blemode phone-client` and run
-   `phonepipe start`. These commands are the firmware's; its docs are authoritative. In G2 + phone
-   mode the phone attaches to the existing central host and, until firmware F2 lands, is admitted
-   only while both G2 arms are connected.
+1. **On the P4** (the commands are the firmware's; its `docs/COMMAND_REFERENCE.md` is
+   authoritative). The Bluetooth boot role must be the client stack (`blemode client`, the
+   default). Then either:
+   - **Pairing code (relay and app console):** sign in as a super admin on serial or the OLED and
+     run `phone pair new` (or Bluetooth › Phone › New code and pair on the OLED). The device makes a
+     16-symbol code, shows it once (`XXXX-XXXX-XXXX-XXXX`, never logged) and keeps pairing open for
+     3 minutes. The console is offered only with such a code and `bleconsole on`.
+   - **Passphrase (relay only):** `phone secret <passphrase>` (super admin, serial or OLED, never
+     over Bluetooth), then `openphone` and `phone pair` (a 60 s window) while the phone advertises.
 2. **On the phone**: ⚙ Settings → **BLE relay pipe**.
-   - Enter the same passphrase. The field checks the rules below as you type and shows the
-     byte count. It never leaves the phone.
-   - Enter the P4's AI base URL exactly as configured there, for example
+   - Enter the code (dashes, spaces and case do not matter; I and L read as 1, O as 0) or the same
+     passphrase. The field says which it is as you type ("Valid pairing code", or the passphrase
+     rules below). It never leaves the phone.
+   - For the relay, enter the P4's AI base URL exactly as configured there, for example
      `https://relay.example.com:8443/v1`, and tap **Approve destination**. The page shows what will
      be approved (`relay.example.com:8443`, DNS name). IP literals such as `https://192.0.2.10/v1`
      or `https://[2001:db8::10]:8443/v1` work too. Forms the firmware would read differently are
      refused with a reason: shorthand/octal/hex IPv4, IPv6 zone IDs, embedded dotted IPv4 or
      IPv4-mapped IPv6, trailing dots, empty or over-long labels, U-labels (use the `xn--` form),
      ports outside 1–65535.
+     The destination is needed for the relay only: with a secret alone the link runs and the device
+     is told the relay is off.
    - Tap **Start** and grant Nearby devices (and notifications) if asked. The status reads
      *Waiting for HardwareOne*.
-3. **On the P4**: `phonepipe enroll` while the phone is advertising, then `phonepipe status`. The
-   phone goes *Authenticating* → *Secure channel up* → *Ready (phone side)*, and *Ready* once the P4
-   sends its first OPEN. Until firmware F1 makes enrollment set it, also run
-   `bleautoreconnect phone on` so the P4 reconnects by itself after the link drops.
+3. **On the P4**: `phone status` (or `relay status`). The phone goes *Authenticating* → *Secure
+   channel up* → *Ready (phone side)*, and *Ready* once the P4 sends its first OPEN.
+   `bleautoreconnect phone on` makes the P4 reconnect by itself at boot and after a drop.
+
+**Relay switch.** The page's **Relay** switch (on by default) is separate from Start/Stop: with it
+off the link (and the console) stays up, the phone announces RELAY_ON 0 (LINK_STATE) and every relay OPEN
+gets OPEN_ERR 16; HardwareOne then reports "relay off in the app" and does not route through the
+phone. RELAY_ON is 1 only while the switch is on *and* a destination is approved.
 
 The P4 finds the phone by a short passive scan for the service UUID, and Android cannot advertise
 faster than about every 100 ms, so an attempt can report `phone not found`; just retry.
@@ -185,16 +213,27 @@ to the firmware responder; it does not reuse the console `SecureChannel`.
 
 | Message | Direction | Bytes | Layout |
 | --- | --- | --- | --- |
-| HELLO | phone → P4 | 49 | `01 ‖ phonePub(32) ‖ phoneNonce(16)` |
-| HELLO_ACK | P4 → phone | 49 | `02 ‖ devicePub(32) ‖ deviceNonce(16)` |
+| HELLO | phone → P4 | 50 | `01 ‖ 01 ‖ phonePub(32) ‖ phoneNonce(16)` |
+| HELLO_ACK | P4 → phone | 50 (a minimum) | `02 ‖ 01 ‖ devicePub(32) ‖ deviceNonce(16)`; bytes after 50 are ignored |
 | CONFIRM | phone → P4 | 19 | `03 ‖ AEAD(kP2D, nonce(0, 0), "ok")` (2 + 16 tag) |
 | CONFIRM_ACK | P4 → phone | 19 | `04 ‖ AEAD(kD2P, nonce(1, 0), "ok")` |
-| REJECT | P4 → phone | 2 | `05 ‖ reason` (handshake only) |
+| REJECT | P4 → phone | 2 (a minimum) | `05 ‖ reason [‖ more]` (handshake only): `05 02` a failed handshake, `05 04 <version>` another channel version |
 | DATA | both | 25 + n | `10 ‖ counter(u64 BE) ‖ ciphertext(n) ‖ tag(16)` |
+
+**Channel version.** Byte 1 of HELLO and HELLO_ACK is the outer channel version, 1
+(`hw1phone::kChannelVersion`); version N keys with the label `HW1-PIPE-v<N>`, so a label change is a
+version change. The P4 reads it first: a HELLO naming another version, or shorter than 50 bytes (an
+app from before the version byte), is answered with REJECT `05 04 01` before any key or pairing
+check, with no cooldown, no failed-pairing strike and the phone status `version` (end error 2,
+Version). The phone treats that REJECT, and a HELLO_ACK naming another version or too short to carry
+one (a firmware from before the byte), as a **version** end: never an authentication failure, no
+cooldown, and the page says "The app and HardwareOne speak different phone link channel versions:
+update the app or the firmware" (Diagnostics names the device's version when the REJECT carried
+it). The version byte stays 1 across 1.x releases.
 
 Key schedule:
 
-- **PSK** = PBKDF2-HMAC-SHA256(passphrase bytes, salt = ASCII `HW1-PIPE-v1` (11 bytes, no NUL),
+- **PSK** = PBKDF2-HMAC-SHA256(secret bytes: the canonical code or the passphrase, salt = ASCII `HW1-PIPE-v1` (11 bytes, no NUL),
   100 000 iterations, 32 bytes). Derived on the runtime thread when the secret loads, before
   advertising, never in a Bluetooth callback.
 - **Shared secret** = X25519(fresh ephemeral private key, devicePub), with a fresh 16-byte nonce per
@@ -245,9 +284,65 @@ inner DATA body.
 | 247 | 244 | 219 | 207 |
 | 517 (P4 standalone) | 512 | 487 | 475 |
 
-The inner HELLO must offer 20–512 and exactly two streams. HELLO_ACK echoes the P4's nonce, carries
-a nonzero phone nonce, says max_streams 2 with reserved bytes 0, and chooses `min(P, offer)` (at
-least 20). Everything from HELLO_ACK on is framed at that size.
+The inner frame header is 12 bytes, little endian: `version 1 | op | stream u16 | seq u32 | len u16 |
+flags | reserved`. Flags bit 0 FIRST and bit 1 LAST fragment a control message (DATA carries
+neither); bits 2–3 are reserved (sent 0, ignored); bits 4–7 are must-understand. Byte 11 is
+reserved (sent 0, ignored).
+
+The inner HELLO is `nonce8 | max_streams 3 | p4_flags | max_value u16 | caps u32`, at least 16
+bytes (extra bytes ignored): it must offer 20–512 and exactly three streams. p4_flags bit 0 is
+CONSOLE_OFFERED. HELLO_ACK is 24 bytes,
+`p4_nonce8 | phone_nonce8 (nonzero) | 3 | phone_flags | chosen u16 | caps u32` with phone_flags
+bit 0 RELAY_ON and bit 1 CONSOLE_WANTED, and chooses `min(P, offer)` (at least 20). Everything from
+HELLO_ACK on is framed at that size. A HELLO under another inner version byte is answered with the
+**version signal** instead, as the phone's first and only frame: exactly
+`01 25 0000 00000000 0200 03 00 | 0200` (a stream-0 RESET 2 under a version-1 header), then the
+session ends (the P4 counts a version-mismatch strike: "phone app too old: update it"). A HELLO with
+the right version byte but another stream count, or a pre-1.0 P4's 12-byte HELLO (no capability
+word), is BAD_PROTOCOL.
+
+**Capability word.** Bit 0 is relay streams, bit 1 the console stream; unknown bits are ignored and
+each side uses the AND of both words (`PipeSession.caps`). The P4 announces 3. The app announces
+relay always and console when the session has a console endpoint (always in the app; a session
+built without one, as in some tests, announces 1). Without the common relay bit the P4 reads
+RELAY_ON as 0 and opens no relay stream; the phone mirrors it: a relay OPEN gets OPEN_ERR 16
+without admission. Without the common console bit the P4 reads CONSOLE_WANTED as 0; the phone reads
+CONSOLE_OFFERED as 0 and answers a console OPEN with 16. The common word is in the stats
+(`PipeStats.caps`, the P4's own in `deviceCaps`) and the counters log line.
+
+**LINK_STATE** (op 0x32, stream 0, at least 4 bytes; byte 0 is the flag byte, bytes 1–3 are
+ignored) goes both ways after READY; before READY it is a protocol error. The phone sends its own
+when its flags change (the relay switch, the destination, CONSOLE_WANTED) and after an OPEN_ERR 16
+or its own console CLOSE, at most once a second from queue time; an unsent one takes the newer
+flags in place. Of the P4's, only the known bit (CONSOLE_OFFERED) is kept. On another stream it is
+BAD_PROTOCOL.
+
+### Extension rules
+
+Firmware 1.0 added these without changing the version byte (additions never change it):
+
+- **Sizes are minimums.** Each message is read up to the fields the app knows; bytes after them are
+  ignored: OPEN_OK, CREDIT, FIN, LINK_STATE, PING, PONG ≥ 4 (PONG echoes PING's first 4 bytes);
+  OPEN_ERR, RESET, CLOSE ≥ 2; CLOSE_ACK ≥ 0; OPEN ≥ 8 + host length; HELLO ≥ 16. The version
+  signal (stream-0 RESET 2) may be longer too. The phone itself always sends the exact sizes.
+- **Unknown bits** in the flag bytes (HELLO byte 9, HELLO_ACK byte 17, LINK_STATE byte 0) and the
+  capability word are ignored, **except the must-understand bits**: 0xC0 in a flag byte and 0xF0
+  in the header flags. One of those set fails the session with **19 MUST_UNDERSTAND**: after
+  HELLO_ACK the phone sends the stream-0 RESET 19 and disconnects; before it (a HELLO with 0xC0)
+  it just disconnects. The phone never sets one. When the P4 refuses a phone's must-understand bit
+  it drops the link without a RESET and shows `app newer`.
+- **UNSUPPORTED** (op 0x33, stream 0, one control message, body ≥ 4: `op u8 | 0 | stream u16`).
+  After READY a whole control message (FIRST..LAST, ≤ 272 bytes) with an op the app does not know,
+  on any stream id, is answered with UNSUPPORTED naming it and skipped; the session stays up. An
+  unsent UNSUPPORTED takes the newest op in place, so a flood never fills the control queue. The
+  P4's UNSUPPORTED is counted (`PipeSession.peerUnsupported`) and never answered. Before READY an
+  unknown op is still BAD_PROTOCOL.
+- **Unknown codes.** A nonzero code the app does not know in a stream RESET or the stream-0 RESET is
+  a failure without a name (`PipeError.OTHER`, shown as "other"; the raw number is kept in
+  `PipeSession.errorCode`, `PipeEnd.code` and the log's `end_code`), never a protocol error; code 0
+  there is BAD_PROTOCOL. An unknown CLOSE reason (relay > 1, console > 5) is accepted, answered
+  with CLOSE_ACK and ends the stream as closed with an error (the console endpoint gets the
+  number).
 
 Before every submit the app checks `value ≤ min(MTU − 3, 512)` and the inner frame against the
 limit in use. A violation ends the session locally without submitting: the stack would otherwise
@@ -303,14 +398,19 @@ allowed:
 
 | Kind | Causes | 30 s cooldown | Encrypted RESET |
 | --- | --- | --- | --- |
-| Authentication | Malformed, wrong-size or out-of-phase HELLO_ACK or CONFIRM_ACK; X25519 failure; CONFIRM_ACK tag failure or plaintext other than `ok`; a received `05 xx` during the handshake; after establishment any outer error (bad tag, counter not increasing, wrong type byte, value shorter than 25); the P4 letting the 4.5 s handshake expire | charged | never |
+| Authentication | A HELLO_ACK of the wrong type or out of phase; a malformed, wrong-size or out-of-phase CONFIRM_ACK; X25519 failure; CONFIRM_ACK tag failure or plaintext other than `ok`; a received `05 xx` other than `05 04` during the handshake; after establishment any outer error (bad tag, counter not increasing, wrong type byte, value shorter than 25); the P4 letting the 4.5 s handshake expire | charged | never |
 | Transport | Disconnect, Bluetooth off, the CCCD rules above, failed link-holder `connect`, notification refused/failed/uncertain/late, oversize value, TX counter exhaustion, event backlog, a handshake expiry after a local stall | no | never |
-| Protocol | Authenticated inner failure: bad frame, sequence or flow, inner HELLO (3 s), reassembly (2 s) or PONG (5 s) deadline, the P4's own stream-0 RESET | no | when safe, never answering the P4's RESET |
-| Cancelled | Stop, Forget, secret change, service shutdown | no | RESET 14 when safe |
+| Protocol | Authenticated inner failure: bad frame, sequence or flow, inner HELLO (3 s), reassembly (2 s), PONG (5 s), console CLOSE_ACK (2 s) or session silence (150 s) deadline, the P4's own stream-0 RESET, the version signal | no | when safe, never answering the P4's RESET or after the version signal |
+| Version | The P4's REJECT `05 04 <version>`, or a HELLO_ACK of another outer channel version or shorter than 50 bytes (checked before any key work) | no | never |
+| Cancelled | Stop, Forget, secret change, service shutdown | no | RESET 18 (PAUSED, the ordinary "phone is stopping" end) when safe |
+
+**Silence watchdogs.** The P4 PINGs after 60 s idle, so a live link is never quiet for long: no P4
+value for 75 s ends the link (transport end, no RESET, disconnect), and no P4 inner frame for 150 s
+fails the session (DEADLINE) as a backstop.
 
 **Cooldown** (R14). One global window of 30 s on `elapsedRealtime` (it counts through sleep),
 charged once per failed attempt, before the admission slot is freed, and never shortened by a
-later charge. While it runs, advertising is off and every CCCD gets 0x11. Saving a new passphrase
+later charge. While it runs, advertising is off and every CCCD gets 0x11. Saving a new secret
 clears it. Android never sends REJECT. A handshake expiry is charged only when the stage was
 waiting on the P4 and Android's own steps were done: CCCD answered within 1 s, each handshake
 notification completed within 1 s of its submit, nothing outstanding (A-5). The page says
@@ -326,10 +426,15 @@ not the P4's own RESET. It goes out after the usual 30 ms gap; the app then disc
 
 ## Streams
 
-The inner protocol is unchanged by stage 4:
+Three slots by class, one increasing stream-ID space: slots 0 and 1 relay, slot 2 the app console
+(OPEN address type 4, port 1, no host; see [App console stream](#app-console-stream)). The control
+queue holds 13 messages (3 slots × 3 + PING, PONG, LINK_STATE, UNSUPPORTED); a 14th is
+NO_RESOURCES. CREDIT, PONG, LINK_STATE and UNSUPPORTED are snapshots: an unsent one takes the newer
+value in place.
 
-- **At most two streams.** A third OPEN gets OPEN_ERR 9 without admission. OPEN order: free slot →
-  allowlist (byte-exact type/host/port) → VPN present → connect-thread cap, all before any DNS or
+- **At most two relay streams.** A relay OPEN while RELAY_ON is 0 gets OPEN_ERR 16 (and a LINK_STATE
+  with the current flags); a third gets OPEN_ERR 9 without admission. OPEN order: relay on → free
+  slot → allowlist (byte-exact type/host/port) → VPN present → connect-thread cap, all before any DNS or
   TCP. Then one VPN-network DNS resolution (DNS names only; the first answer the tunnel routes), a
   route check, a socket bound to the VPN network, and **one** connect. DNS plus connect is bounded at
   2.5 s from the reassembled OPEN (the agreed ceiling is 3 s). OPEN_OK only after the TCP connect; no
@@ -337,35 +442,101 @@ The inner protocol is unchanged by stage 4:
 - **IDs** are nonzero and strictly increasing; gaps are allowed and skipped IDs are retired. A
   non-OPEN frame for an ID above the high-water mark is a session error. Only inner sequences are
   contiguous (the inner 32-bit sequence stops at 0xFFFFFFFE).
-- **Flow control:** 4 KiB ring per direction per stream. OPEN_OK grants the design's initial 1024
-  (as in the firmware's goldens); every later credit to the P4 is `consumed + 4096` (Q11), coalesced at 512 bytes or 100 ms, where *consumed* means accepted by a TCP
-  write. Grants from the P4 above `sent + 4096` or below a previous grant are flow errors.
+- **Flow control:** 4 KiB ring per direction per stream. A relay OPEN_OK grants 1024, the console's
+  4096; every credit to the P4 is `consumed + 4096` (Q11), decided at each send opportunity once it
+  is at least 512 bytes past the last grant or 100 ms after it (so the first CREDIT, 4096, follows a
+  relay OPEN_OK at once). *Consumed* means accepted by a TCP write (relay) or handed to the console
+  endpoint (console, at once). Grants from the P4 above `sent + 4096` or below a previous grant are
+  flow errors.
 - **Ends:** TCP EOF → FIN with the exact byte count after all DATA; the P4's FIN →
-  `shutdownOutput()` after queued writes. The P4's CLOSE (reason 1 is its normal end of every
-  request) gets CLOSE_ACK and purges anything queued for that stream; no OPEN_OK or OPEN_ERR
-  follows it. Android itself never sends CLOSE.
-- **PING** only with live streams after 5 s of RX silence; PONG is due within 5 s.
+  `shutdownOutput()` after queued writes. The P4's CLOSE (known reasons: relay 0 and 1, console
+  0..5; any other is a close with an error) gets CLOSE_ACK and purges anything queued for that
+  stream; no OPEN_OK or OPEN_ERR follows it. A CLOSE for an ID the phone refused, reset or retired
+  gets CLOSE_ACK for any reason. Android never
+  CLOSEs a relay stream; it may CLOSE the console and then needs CLOSE_ACK within 2 s.
+- **PING** only while an accepted relay stream is open, after 5 s without a P4 frame; PONG is due
+  within 5 s. The P4's own PINGs (5 s with a relay open, 60 s idle) get PONG at once.
 
 | Code | Name | Sent by Android when |
 | --- | --- | --- |
-| 1 | BAD_PROTOCOL | malformed or out-of-order frame (session RESET) |
-| 2 | UNSUPPORTED_VERSION | inner frame version ≠ 1 |
+| 1 | BAD_PROTOCOL | malformed or out-of-order frame (session RESET); console stream RESET for a malformed record |
+| 2 | UNSUPPORTED_VERSION | the version signal only (a HELLO under another inner version byte) |
 | 4 | TARGET_DENIED | OPEN_ERR: destination is not the approved one. RESET/OPEN_ERR: streams ended by a destination change |
 | 5 | VPN_UNAVAILABLE | no VPN covering this app, Network permission off, socket bind refused, tunnel has no DNS server it routes (DNS names), resolved address not routed; streams ended by VPN loss or a route change |
 | 6 | DNS_FAILED | resolution through the VPN failed |
 | 7 | CONNECT_FAILED | TCP connect failed |
 | 8 | CONNECT_TIMEOUT | DNS + connect over 2.5 s |
-| 9 | BUSY | both stream slots live |
+| 9 | BUSY | both relay slots live, or a second console |
 | 10 | NO_RESOURCES | four connect attempts (live plus abandoned DNS lookups) outstanding; control queue full |
 | 11 | TCP_IO | stream RESET: socket read/write failed (the other stream survives) |
 | 12 | FLOW_VIOLATION | DATA beyond credit, bad CREDIT |
-| 13 | DEADLINE | reassembly or PONG deadline (an inner-HELLO timeout ends silently: no HELLO_ACK went out) |
-| 14 | CANCELLED | session RESET on Stop, Forget, secret change, shutdown. Never sent as OPEN_ERR today; reserved for a local cancellation |
+| 13 | DEADLINE | reassembly, PONG, console CLOSE_ACK or 150 s silence deadline (an inner-HELLO timeout ends silently: no HELLO_ACK went out) |
+| 16 | SERVICE_OFF | OPEN_ERR: a relay OPEN while RELAY_ON is 0, a console OPEN while CONSOLE_WANTED is 0 |
+| 17 | UNSUPPORTED | OPEN_ERR: a console OPEN on a port other than 1 |
+| 18 | PAUSED | session RESET on Stop, Forget, secret change, shutdown (the ordinary end) |
+| 19 | MUST_UNDERSTAND | session RESET: the P4 set a must-understand bit (header flags 0xF0, flag byte 0xC0) this app does not know |
 
-Code 3 (NOT_AUTHORIZED) appears only locally, as the last-end reason after a REJECT; 15 (display
-priority) is the P4's. Every OPEN_ERR
+Code 3 (NOT_AUTHORIZED) appears only locally, as the last-end reason after a REJECT `05 02`; code 2
+(version) is also the last-end reason of a version end; 14
+(cancelled) and 15 (display priority) are the P4's. A received code above 19 is "other". Every OPEN_ERR
 goes before OPEN_OK, and no DATA is sent on a stream before its OPEN_OK, so no HTTP byte has passed
 the phone when one is sent.
+
+## App console stream
+
+Slot 2 carries the app console when both sides want it: the P4 offers it (CONSOLE_OFFERED, only with
+a secret from `phone pair new` and `bleconsole on`) and the phone wants it (CONSOLE_WANTED). The
+P4 opens it (`OPEN limit 4096, port 1, type 4, no host`); the phone answers OPEN_OK 4096, or
+OPEN_ERR 16 (not wanted, followed by a LINK_STATE), 17 (port ≠ 1) or 9 (a second console). Credit
+is 4096 each way; FIN on the console is a protocol error.
+
+Records (`PipeRecords`, a port of `BLE_PhonePipeConsoleCore.h`): `type u8 | flags u8 (bit0 MORE) |
+len u16 LE | payload`. From the P4: INFO 0x01 (first and once: `{"v":1,"fw","model","line":511,
+"bin":489,"auth":true,"resume":false}`), TEXT 0x02 and BLOB 0x03 (≤ 1024 per record, MORE chains ≤
+4608), CARD 0x04, MIRROR 0x05, ABORT 0x06 (cuts the open chain), TICKET 0x07 reserved. From the
+phone: COMMAND 0x81 (one CLI line, 1–511 bytes), BINARY 0x82 (one OTA frame, 13–489 bytes,
+starting `00 'HW1OTA' 01`), RESUME 0x83 reserved. Unknown types are skipped. A malformed record
+from the P4 ends the stream with RESET 1.
+
+Closing: the P4 CLOSEs with 1 (error, it reopens after a backoff), 2 (renewed, at once), 3 (console
+turned off on the device; once offered again), 4 (not wanted; once wanted again) or 5 (signed out
+by the device). The phone may CLOSE it itself (reasons 0–5) and must get CLOSE_ACK within 2 s;
+while CONSOLE_WANTED stays on the P4 then reopens after 2, 5 and 10 s (BLE_PhonePipeConsole.cpp
+`settle`). To stop the console, clear CONSOLE_WANTED: the P4 closes with 4.
+
+`PipeConsole` (one instance, `PhonePipe.console`) is the endpoint: `state` (OFF / NOT_OFFERED /
+OPENING / OPEN), `info` (the INFO fields), `events` (Opened, Text, Blob with its `enc:"raw"` header,
+Card, Mirror, Abort, Ended), `sendCommand` / `sendBinary` (queued whole into the 4 KiB window as the
+P4's credit frees room, a bounded outbox for the rest), `close(reason)` and `setWanted`. Queued
+records die with their stream and are never replayed.
+
+### The app's console on the stream
+
+`ble/PhoneLinkConsole` runs the app console on it, under the same transport-independent logic as
+the direct connection (`ble/ConsoleCore`: card interception, captures and their failure
+attribution, sign-in tracking, the watchdog, binary bodies, counters). `BleManager` uses one link
+at a time: attaching to the stream ends a direct connection and a direct connect (or SCAN) lets the
+stream go. CONSOLE_WANTED is on only while the app's console is attached.
+
+| Stream | App |
+| --- | --- |
+| TEXT (one per reply: result, its output lines, a session notice) | the line pipeline of a decrypted Secure Channel message |
+| BLOB + its `enc:"raw"` TEXT header | the `fileread … bin` body, then the header (an orphan BLOB is dropped) |
+| CARD (bare JSON) | a notification card |
+| MIRROR (`outble`, `blesend`) | console lines only: never a capture's reply, never the sign-in |
+| ABORT of a TEXT chain | the armed capture ends as timed out (its page re-asks); a plain reply's partial lines are shown as cut |
+| ABORT of a BLOB chain | nothing: the device answers the same `fileread` in base64 |
+| COMMAND | one command line, at most INFO `line` (511) bytes; a newline is sent as a space |
+| BINARY | one OTA frame; chunk = INFO `bin` − 12 = 477 B. Frames and the `otawrite status` checkpoint share one ordered queue that waits for credit (never drops on FULL) |
+
+The pipe's encryption makes the session confidential to the device (`bleSessionConfidential`), so
+file verbs, `bin` reads and OTA work without Secure Channel v1 or `blesecret`. Each stream starts
+signed out; its end (any CLOSE, a RESET, the link going down) signs out and unwinds captures, and
+the normal auto-login runs on the next open. "Open the console when the phone link is up"
+(`PipeStore.consoleAuto`, default on, on the phone link page) attaches automatically when the
+device offers the console, unless the app is connected directly; "Detach console" (Devices page)
+clears CONSOLE_WANTED and keeps the link and relay up, and no automatic attach follows until the
+link offers the console anew.
 
 ## Configuration changes
 
@@ -380,20 +551,35 @@ Stream IDs are never reused, so the P4 must OPEN a new ID for the new destinatio
 can reach it. The stream-ID high-water mark, outer counters and inner sequences carry on. While
 the pipe is stopped the stored destination is simply replaced.
 
-**Authority changes** end the session: a new passphrase (the old PSK stops admitting and
-advertising at once, then best-effort RESET 14 and disconnect; the new PSK is derived and only then
-is the cooldown cleared), Forget and Stop. Change the passphrase on both
-sides; on the P4, changing `phonepipesecret` drains its pipe and invalidates its enrollment, so
-enroll again there.
+**Relay switch and destination** change RELAY_ON only: the session stays up and the P4 gets a
+LINK_STATE; streams already open are not ended by the switch (the P4 stops opening new ones).
 
-**Forget** deletes this phone's passphrase, destination and last-authenticated time, and stops the
-pipe. It cannot remove anything stored on the P4: clear `phonepipesecret` (or run `phonepipe
-forget`) there if you no longer want it.
+**Authority changes** end the session: a new secret (the old PSK stops admitting and advertising
+at once, then best-effort RESET 18 and disconnect; the new PSK is derived and only then is the
+cooldown cleared), Forget and Stop. Change the secret on both sides; on the P4, `phone secret` and
+`phone pair new` stop its link and clear its enrollment, so pair again there.
 
-## Passphrase
+**Forget** deletes this phone's secret, destination and last-authenticated time, and stops the
+pipe. It cannot remove anything stored on the P4: run `phone forget` (and `phone secret clear`)
+there if you no longer want it.
 
-`PipeSecret.normalize` accepts only what the P4's serial command `phonepipesecret` stores
-unchanged, so both sides derive from the same bytes. Checks, in order:
+## Link secret: pairing code or passphrase
+
+`PipeSecret.normalize` accepts only what the P4's `phone secret` command (BLE_Server.cpp
+`phoneSecretCommand`) stores, so both sides derive from the same bytes.
+
+**Pairing code** (`PipePairCode`, a port of `BLE_PhonePairCode.h`): 16 symbols of
+`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, 15 data symbols and a check symbol over GF(2^5) (x^5 + x^2 +
+1), so any single wrong symbol or swap of two is rejected. Entry is forgiving: outer ASCII
+whitespace trimmed (CR/LF included, for a pasted code), case folded, `-` and space dropped anywhere,
+I/L read as 1 and O as 0; any other byte means "not a code". A valid code (at most 128 bytes after
+the trim, as the device checks first) is stored and fed to PBKDF2 as its 16 canonical uppercase
+symbols, exactly as the device stores it; the device canonicalises code-shaped `phone secret`
+input the same way. A code from `phone pair new` gives relay and console; the same code typed with
+`phone secret` gives the relay only (the device marks only its own codes). A 16-symbol entry whose
+check symbol does not match is refused as a mistyped code.
+
+**Passphrase**, for anything that is not a code. Checks, in order:
 
 1. Reject U+0000, CR or LF anywhere (the serial console cannot enter them), and any unpaired
    surrogate.
@@ -407,7 +593,8 @@ unchanged, so both sides derive from the same bytes. Checks, in order:
    (0x21–0x2F, 0x3A–0x40, 0x5B–0x60, 0x7B–0x7E). Bytes ≥ 0x80 count toward the length but belong to
    no class.
 
-PBKDF2 runs over exactly the resulting bytes. Refusal messages never contain the input, and the
+PBKDF2 runs over exactly the resulting bytes. The page shows which kind is stored ("pairing code"
+or "passphrase (relay only)"), never the value. Refusal messages never contain the input, and the
 field is masked by default and never saved in instance state. The P4 itself checks byte length
 only (it does not validate UTF-8) and a settings restore there bypasses its policy, so a P4 secret
 outside these rules may be impossible to enter on Android; the app never claims otherwise.
@@ -416,9 +603,9 @@ outside these rules may be impossible to enter on Android; the app never claims 
 
 | Item | Where |
 | --- | --- |
-| Pipe passphrase (the normalised bytes) | `SecretBox` alias `hw_pipe_key` |
+| Link secret (the normalised bytes: a canonical code or the passphrase) | `SecretBox` alias `hw_pipe_key` |
 | Approved destination (`{"v":2,"type","host","port"}`) | `SecretBox` alias `hw_pipe_config` |
-| `enabled`, last authenticated time, secret/destination versions | plain app preferences |
+| `enabled`, relay switch, last authenticated time, secret/destination versions | plain app preferences |
 
 - Each `SecretBox` is a separate non-exportable AES-256-GCM Keystore key (StrongBox when present).
   The pipe shares no key with the console passphrase or the login credentials.
@@ -426,7 +613,7 @@ outside these rules may be impossible to enter on Android; the app never claims 
   the wall-clock time of the last local READY, not a claim that the P4 stored anything.
 - **Migration.** A record from the earlier bonded design (alias `hw_pipe_enrollment`) is read once:
   only its destination is kept (re-validated as an OPEN target), and its address and time are
-  dropped with it. The passphrase has to be entered.
+  dropped with it. The secret has to be entered.
 - **Readable while locked after the first unlock.** The keys need no unlocked device and no user
   authentication, deliberately, so a restart while the phone is locked can still serve. Before the
   first unlock after a reboot, nothing runs.
@@ -458,7 +645,7 @@ restart or recovery-latency guarantee is claimed.
 | Nearby devices withdrawn | Paused: server closed, still enabled; resumes within about a second of the grant | Grant it again |
 | VPN down → up | READY kept, OPEN_ERR 5 meanwhile (above) | Always-on VPN, with this app not excluded |
 | Locked / Doze, idle READY | Foreground service keeps network access; handshake wake lock; suspend-inclusive clocks | None |
-| Stop (page or notification) | Disabled; best-effort RESET 14; everything closed | Start again |
+| Stop (page or notification) | Disabled; best-effort RESET 18 (PAUSED); everything closed | Start again |
 | Force stop / Task Manager stop | Nothing runs until the app is opened, then an enabled pipe resumes | Reopen the app |
 | Battery "Restricted" | Android stops the service in the background; the pipe stays enabled, the page shows the stop and the "Tap to resume" notification is posted | Do not choose it. Otherwise open the app (or tap the notification) to resume |
 
@@ -481,23 +668,34 @@ The page and the notification use the same line (`PhonePipe.summary`):
 | Shown | Meaning |
 | --- | --- |
 | Off / Off · not configured | Not running (or the reason it did not start) |
-| Not configured | No passphrase or no destination |
+| Not configured | No pairing code or passphrase |
 | Paused · allow the Nearby devices permission / Paused · Bluetooth off | A Bluetooth prerequisite stops the BLE service; still enabled |
 | Waiting for HardwareOne | Advertising |
 | Authenticating | A candidate is admitted; HW1-PIPE-v1 handshake running |
 | Secure channel up | CONFIRM_ACK verified; HELLO_ACK not yet completed locally |
 | Ready (phone side) | HELLO_ACK's notification completed locally; the P4 has not sent an OPEN this session |
 | Ready / Ready · N streams | The P4 has sent at least one OPEN this session |
-| … · relay network unavailable | Suffix while no VPN covers the app or the Network permission is off |
+| Linked · relay off in the app | READY with RELAY_ON 0 (switch off or no destination); HardwareOne's own status says "relay off in the app" |
+| … · console open | Suffix while the console stream is open |
+| … · relay network unavailable | Suffix while no VPN covers the app or the Network permission is off (relay on) |
+| The app and HardwareOne speak different phone link channel versions: update the app or the firmware | The last session ended on the outer channel's version byte (REJECT `05 04`, or a HELLO_ACK of another version); HardwareOne's status shows `version` ("phone app speaks another link version"). No cooldown |
+| HardwareOne speaks another phone link version: update the app or the firmware | The last session ended with the version signal (HardwareOne shows "phone app too old: update it") |
+| The device uses a link feature this app does not know: update the app | The last session ended with 19 MUST_UNDERSTAND (either side), until a session is ready again |
 | Authentication failed or timed out · retry in N s | Cooldown running |
 
 READY is local readiness: it does not prove the P4 consumed HELLO_ACK or committed anything.
 "Relay reachable" is never a state.
 
 Diagnostics (endpoint-free): Bluetooth and advertising state, session stage, VPN covering this
-app, cooldown seconds, ATT MTU / inner frame, sessions, live streams, OPENs this session /
+app, cooldown seconds, session id (corr, as `relay status` prints it), relay announced, console
+offered / open, ATT MTU / inner frame, sessions, live relay streams, OPENs this session /
 connected, frames in/out, bytes to relay / to device, last OPEN → OPEN_OK time, OPEN_ERR and stream
-RESET counts by code, the last session end (kind · error and code) and stale callbacks dropped.
+RESET counts by code, the last session end (kind · error and code, named as the firmware's
+`endReasonId` names them: `protocol (1)`, `version (2)`, `paused (18)`, …; an unknown code shows as
+"other" with its number in `PipeStats.lastErrorCode`; a version end adds what each side speaks,
+`PipeStats.deviceChannelVersion` from the REJECT), the common capability word and the
+UNSUPPORTED counts (`PipeStats.caps`, `deviceCaps`, `unknownOps`, `peerUnsupported`) and stale
+callbacks dropped.
 
 ## Android and platform limits
 
@@ -533,8 +731,11 @@ These are facts about public Android APIs and the Bluetooth stack (targetSdk 35)
 
 ## Qualification — results (2026-10-17)
 
-Run on a Pixel (GrapheneOS, Android 17) against a HardwareOne P4 whose firmware includes the stage-4
-pipe, the phone-reconnect fix and the MTU-after-discovery fix, in G2-client and phone-client mode.
+Run with app 2.7.0 on a Pixel (GrapheneOS, Android 17) against a HardwareOne P4 whose firmware
+includes the stage-4 pipe, the phone-reconnect fix and the MTU-after-discovery fix, in G2-client
+and phone-client mode (the Bluetooth roles of that firmware; 1.0 has one client role for glasses,
+ring and phone). These results predate phone link v2 and the console stream; none of this has been
+repeated with firmware 1.0 yet.
 
 **Passed:**
 - **Enrollment and the secure channel.** MTU and inner frame were 244 / 216 in G2-client mode and
@@ -570,7 +771,9 @@ pipe, the phone-reconnect fix and the MTU-after-discovery fix, in G2-client and 
 - a real low-memory kill;
 - two concurrent streams;
 - glasses, ring and phone connected together;
-- more than one advertising phone.
+- more than one advertising phone;
+- everything new in phone link v2: the relay switch, pairing-code admission, the console stream
+  (console, captures and OTA over it) and relay plus console together.
 
 The procedure below is the checklist the run followed.
 
@@ -620,7 +823,7 @@ second advertising phone if one is available.
 This builds `app/build/outputs/apk/debug/app-debug.apk` as a separate app,
 `com.hardwareone.console.pipetest` (version name suffix `-pipetest`), so the everyday
 `com.hardwareone.console` install and its data are untouched. The test install has its own
-passphrase, destination, Keystore keys, permissions and battery setting; set them up separately,
+link secret, destination, Keystore keys, permissions and battery setting; set them up separately,
 and make sure a per-app VPN configuration includes its package name. Run the pipe in only one
 install at a time: both would advertise the same service UUID, and the P4 takes the first it finds.
 
@@ -634,11 +837,11 @@ rolled over at 512 KiB), exported from the pipe page (**EXPORT LOG**) and cleare
 | --- | --- |
 | `run` | `elapsed_ms`, `app`, `last_exit` (one per service start; the previous process's ApplicationExitInfo reason, code, importance and time, no description) |
 | `session` | `corr`, `ready_ms`, `end_ms`, `end_kind`, `end_code`, `authenticated`, `unsettled`, `stale_callbacks`, `retired_instance_callbacks` |
-| `stream` | `corr`, `id`, `open_to_result_ms`, `result` (`open_ok` / `open_err:<code>` / `none`), `end` (`close:<0\|1>` / `reset:<code>` / `session_end` / `none`), `bytes_to_p4`, `bytes_from_p4`, `peer_reset`, `peer_close` |
-| `counters` | written at export: per-code OPEN_ERR and RESET counts and session totals for the running pipe |
+| `stream` | `corr`, `id`, `open_to_result_ms`, `result` (`open_ok` / `open_err:<code>` / `none`), `end` (`close:<0..5>` / `reset:<code>` / `session_end` / `none`), `bytes_to_p4`, `bytes_from_p4`, `peer_reset`, `peer_close` (relay and console streams alike) |
+| `counters` | written at export: per-code OPEN_ERR and RESET counts and session totals for the running pipe, `last_end_code` (the raw code, also for "other"), `caps`, `device_caps`, `unknown_ops`, `peer_unsupported` (the current session) |
 
-`corr` is the P4's pipe HELLO nonce as wire-order hex, the same string `phonepipe stats` and the P4's
-`LLM_PATH` records print; the pipe page's Diagnostics show the current one ("Session id (corr)").
+`corr` is the P4's pipe HELLO nonce as wire-order hex, the same string the P4's `relay status`
+prints as `corr=` (`relay=on|off|unknown corr=<16 hex>`) and its `LLM_PATH` records carry; the pipe page's Diagnostics show the current one ("Session id (corr)").
 Times are `elapsedRealtime`, so match the two sides by `corr` and stream id. No line holds an
 endpoint, address, passphrase or content.
 ## Tests
@@ -647,7 +850,12 @@ endpoint, address, passphrase or content.
 ./gradlew :app:testDebugUnitTest --tests 'com.hardwareone.console.pipe.*'
 ```
 
-458 JVM tests in `app/src/test/java/com/hardwareone/console/pipe/`, all passing (2026-10-16):
+The JVM tests in `app/src/test/java/com/hardwareone/console/pipe/`, all passing. The firmware
+fixtures under `app/src/test/resources/pipe/` are byte-for-byte copies of hardwareone-idf
+`tools/ble_secure/fixtures/` (each test checks its SHA-256): `phone_pipe_v2_sessions.json` (X1),
+`phone_pipe_v2_negative.json` (X2), `phone_pipe_v1_passphrase.json` (X3, the `phone secret`
+copy), `phone_console_v2_records.json` (X4) and `phone_secure_channel_v1_pipe_v2_vectors.json`
+(the MTU-247 golden transcript).
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
@@ -656,11 +864,14 @@ endpoint, address, passphrase or content.
 | `PipeEngineResetAndReadinessTest` | 5 | the teardown RESET never delaying the disconnect, readiness only after the last HELLO_ACK fragment |
 | `PipeEngineTest`, `PipeEngineRoutesTest` | 31, 6 | TCP streams, credit, FIN/CLOSE, retirement, no replay, route rechecks, over the encrypted harness |
 | `PipeSessionWireTest`, `PipeSessionStreamTest`, `PipeExhaustionTest` | 77, 57, 4 | the inner protocol at P (64/244/247/517), the fixture's inner HELLO/HELLO_ACK, Q12 stream IDs, bounds |
-| `PipeAttPolicyTest`, `PipeSecretTest`, `PipeConfigTest`, `PipeCooldownTest`, `PipeTargetTest` | 22, 26, 15, 9, 44 | ATT decisions, passphrase bytes (incl. the fixture PSK), records and migration, cooldown, destinations |
-| `PipeFixtureX1SessionsTest` | 10 | the firmware's X1 sessions at MTU 64/244/247/517: every phone value byte for byte (timing aligned where the fixture's scripted phone credits or PINGs differently), every P4 value accepted |
-| `PipeFixtureX2NegativeTest` | 32 | all 40 X2 vectors: the four contract vectors rejected (AUTH, no REJECT, one disconnect), phone-side encoder parity, Android's own responses |
+| `PipeConsoleTest` | 10 | the console endpoint on a session and through the engine: switches and LINK_STATE, records and reassembly, queuing within credit, CLOSE/CLOSE_ACK deadline, RESET 1, refusals 16/17/9, relay off, RESET 18, the 150 s watchdog |
+| `PipeAttPolicyTest`, `PipeSecretTest`, `PipeConfigTest`, `PipeCooldownTest`, `PipeTargetTest` | 22, 28, 15, 9, 44 | ATT decisions, secret bytes (codes and passphrases, the fixture PSK), records and migration, cooldown, destinations |
+| `PipeFixtureX1SessionsTest` | 10 | X1 v2 at MTU 64/244/247/517 replayed as the firmware's reference phone does: every phone value byte for byte (308 frames), send times, every console record, every CLOSE reason, the RESET 18 end |
+| `PipeFixtureX2NegativeTest` | 7 | all 131 X2 vectors (firmware 1.0 regeneration, with the outer channel version byte): contract answers, version refusals that are never AUTH, synthetic refusals, UNSUPPORTED, must-understand and unknown-code answers, frames built byte for byte or never built, outer/GATT vectors against the channel and `PipeAttPolicy`, grouped as the reference phone's `test_x2.py` |
+| `PipeSessionExtensionTest` | 19 | the 1.0 extension rules the vectors leave open: every must-understand bit, reserved bits, UNSUPPORTED (stream ids, fragments, flood, never answered), longer bodies, unknown codes and CLOSE reasons, the capability AND |
 | `PipeFixtureX3PassphraseTest` | 39 | all 32 X3 texts: accept/reject, stored bytes and PSK identical to the P4's |
+| `PipeFixtureX4RecordsTest` | 7 | all 73 X4 record vectors through the assembler (every split), the receiver and the builders; all 535 code vectors (canonical, display, reason, stored bytes, PSK) |
 | `PipeLogRecordsTest` | 9 | stream and session records and the JSON line shapes of the qualification log |
 
 `PipeGattServer`, `PipeRuntime` and `PhonePipeService` need Android and are covered only by review
-and the hardware qualification below. Tests use synthetic destinations only.
+and the hardware qualification above (stage 4 only). Tests use synthetic destinations only.

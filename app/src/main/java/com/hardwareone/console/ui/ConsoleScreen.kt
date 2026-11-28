@@ -81,6 +81,7 @@ fun ConsoleScreen(
     val commandHistory by vm.commandHistory.collectAsState()
     val authenticated by vm.authenticated.collectAsState()
     val currentUser by vm.currentUser.collectAsState()
+    val transport by vm.consoleTransport.collectAsState()
 
     // rememberSaveable so a fold/unfold (or rotation) keeps the typed line.
     var input by rememberSaveable { mutableStateOf("") }
@@ -89,7 +90,10 @@ fun ConsoleScreen(
     val isCompact = widthSizeClass == WindowWidthSizeClass.Compact
 
     val header: @Composable () -> Unit = {
-        Header(nav = nav, state = state, authenticated = authenticated, user = currentUser)
+        Header(
+            nav = nav, state = state, authenticated = authenticated, user = currentUser,
+            viaLink = transport == com.hardwareone.console.ble.ConsoleTransport.PHONE_LINK,
+        )
     }
     val logView: @Composable (Modifier) -> Unit = { m -> LogView(log, logTotal, m) }
     val inputBar: @Composable () -> Unit = {
@@ -161,6 +165,7 @@ private fun Header(
     state: ConnectionState,
     authenticated: Boolean,
     user: String?,
+    viaLink: Boolean,
 ) {
     val hw = LocalHwColors.current
     Column(
@@ -171,7 +176,7 @@ private fun Header(
         AppHeader(nav)
         // Row 2: connection / login status, always on its own line.
         Text(
-            text = statusLabel(state, authenticated, user),
+            text = statusLabel(state, authenticated, user, viaLink),
             color = statusColor(state, hw),
             style = MaterialTheme.typography.labelMedium,
             maxLines = 1,
@@ -355,15 +360,33 @@ internal fun LoginDialog(
     canRemember: Boolean,
     onDismiss: () -> Unit,
     onSubmit: (String, String, Boolean) -> Unit,
+    /** What the device said about the last attempt (failed, locked out, session expired). */
+    notice: String? = null,
+    /** elapsedRealtime() until which the device's login lockout runs; 0 when none. */
+    lockedUntil: Long = 0L,
 ) {
     var user by remember { mutableStateOf(initialUsername) }
     var pass by remember { mutableStateOf("") }
     var remember by remember { mutableStateOf(false) }
+    // Count the lockout down so the button comes back by itself (no retry is sent meanwhile).
+    var now by remember { mutableStateOf(android.os.SystemClock.elapsedRealtime()) }
+    LaunchedEffect(lockedUntil) {
+        while (lockedUntil > now) {
+            kotlinx.coroutines.delay(1_000)
+            now = android.os.SystemClock.elapsedRealtime()
+        }
+    }
+    val lockedSecs = ((lockedUntil - now + 999) / 1000).coerceAtLeast(0)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Log in") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (lockedSecs > 0) {
+                    Text("Locked out by the device. Try again in $lockedSecs s.", color = LocalHwColors.current.danger)
+                } else if (notice != null) {
+                    Text(notice, color = LocalHwColors.current.danger)
+                }
                 OutlinedTextField(
                     value = user,
                     onValueChange = { user = it },
@@ -396,7 +419,9 @@ internal fun LoginDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onSubmit(user, pass, remember) }) { Text("LOG IN") } },
+        confirmButton = {
+            TextButton(onClick = { onSubmit(user, pass, remember) }, enabled = lockedSecs == 0L) { Text("LOG IN") }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("CANCEL") } },
     )
 }

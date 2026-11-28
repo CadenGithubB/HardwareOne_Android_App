@@ -6,6 +6,15 @@ pages for device status, sensors, battery, and the on-device LLM. It speaks the 
 plaintext CLI **and, optionally, an app-layer encrypted channel** (X25519 +
 ChaCha20-Poly1305) that makes the console link confidential **without any BLE pairing/bonding**.
 
+> **Firmware:** the code in this repository needs HardwareOne firmware **1.0** and does not work
+> with 0.99.x firmware; for a device that stays on 0.99.x, use the 2.7.1 release. The firmware 1.0
+> support has not been tested on hardware yet. See the `[Unreleased]` upgrade notes in
+> [CHANGELOG.md](CHANGELOG.md) (firmware 1.0 is a full-erase install, so the phone link is paired
+> again).
+
+- **Two ways to connect:** directly, to a device running its console server (`openconsole`), or
+  over the **phone link**, the encrypted link a device in normal use keeps to the phone, which
+  carries the console beside the relay.
 - **More than a console:** a **Devices** page (scan / connect / battery) and a **Console**,
   plus drill-in pages for **device status**, **sensors** (with a live gamepad visualizer),
   **battery**, **on-device LLM chat** (replies streamed token-by-token), and a **file
@@ -14,17 +23,20 @@ ChaCha20-Poly1305) that makes the console link confidential **without any BLE pa
   checkpointed encrypted binary BLE transfer, and let the device's native ESP-IDF recovery updater
   verify/install it. The app reconnects, observes the firmware health trial, and acknowledges the
   durable result.
-- **Optional BLE relay pipe (experimental, hardware-tested with a HardwareOne P4):** for a HardwareOne P4, the
-  phone acts as a Bluetooth peripheral and carries the device's **end-to-end encrypted** relay
-  traffic as opaque bytes through your WireGuard tunnel — the app never sees inside the TLS. No
-  pairing: the Bluetooth hop has its own app-layer channel (HW1-PIPE-v1) keyed by a dedicated pipe
-  passphrase. One approved destination. Off by default; see
-  [docs/BLE_RELAY_PIPE.md](docs/BLE_RELAY_PIPE.md).
+- **Optional phone link / BLE relay pipe (experimental):** for a HardwareOne P4, the phone acts as
+  a Bluetooth peripheral and carries the device's **end-to-end encrypted** relay traffic as opaque
+  bytes through your WireGuard tunnel — the app never sees inside the TLS — and, when the device
+  offers it, the app console. No Bluetooth pairing or bond: the link has its own app-layer channel
+  (HW1-PIPE-v1) keyed by the link secret, either the 16-symbol pairing code from the device's
+  `phone pair new` (relay and console) or a passphrase from `phone secret` (relay only). One
+  approved relay destination, and a relay switch separate from the link. Off by default. The
+  firmware 1.0 version of the link has not been tested on hardware yet (the earlier version was);
+  see [docs/BLE_RELAY_PIPE.md](docs/BLE_RELAY_PIPE.md).
 - **No Firebase, no Play Services, no analytics, no Nearby/Fast Pair.** Only
   `android.bluetooth.*` plus FOSS libraries (AndroidX, BouncyCastle).
-- **Network access only for the pipe.** The `INTERNET` permission exists solely for the BLE relay
+- **Network access only for the relay.** The `INTERNET` permission exists solely for the BLE relay
   pipe; nothing else in the app opens a socket, and the pipe connects only to the one relay
-  destination you approved, only through the VPN.
+  destination you approved, only through the VPN. The console over the phone link uses no network.
 - **Security built in:** optional encrypted channel; login credentials encrypted in the
   hardware **Keystore** behind **biometric/PIN**; encrypted on-device **log storage**;
   `FLAG_SECURE` (screenshots/recording blocked).
@@ -141,8 +153,23 @@ at your GitHub releases page. For F-Droid, the
 
 ## 5. How the app talks to the device
 
-The connection sequence is exactly what the firmware enforces (see
-[`BleManager.kt`](app/src/main/java/com/hardwareone/console/ble/BleManager.kt)):
+The console runs on one of two Bluetooth links at a time
+([`BleManager.kt`](app/src/main/java/com/hardwareone/console/ble/BleManager.kt)); everything above
+the link (the request layer, captures, sign-in tracking, notification cards, OTA frames) is shared
+([`ConsoleCore.kt`](app/src/main/java/com/hardwareone/console/ble/ConsoleCore.kt)):
+
+- **Direct:** the app is the GATT client of the device's Command service, below. Firmware 1.0
+  offers it only in its console server role: run `openconsole` on the device (it closes the
+  glasses, ring and phone link; `closeconsole` sets the client role back and `openble` then brings
+  the client stack up again).
+- **Phone link:** the device connects to the phone (the app is the GATT server) and runs the
+  console as one stream of the phone link, inside its HW1-PIPE-v1 encryption. The device offers it
+  only with a pairing code from `phone pair new` and `bleconsole on`. Commands, replies and the
+  login are the same as below; the stream carries them as records (see
+  [docs/BLE_RELAY_PIPE.md](docs/BLE_RELAY_PIPE.md#app-console-stream)). It needs no Secure
+  Channel passphrase, and the STATUS characteristic does not exist on it.
+
+The direct connection sequence is exactly what the firmware enforces:
 
 1. `connectGatt(autoConnect = false, TRANSPORT_LE)`; on connect, request **HIGH**
    connection priority.
@@ -154,23 +181,52 @@ The connection sequence is exactly what the firmware enforces (see
    write `0x0001` to its CCCD (`0x2902`). Skipping the CCCD write = no data.
 5. **If a secure-channel passphrase is configured**, run the handshake (below) before
    anything else; otherwise talk plaintext.
-6. **Log in** (required by default): send `login <user> <pass>` to **REQUEST**. Success
-   replies `Login successful …`; any command before login replies `Authentication required …`.
-7. Send any CLI command to **REQUEST**; replies arrive asynchronously as **RESPONSE**
-   notifications and stream into the log.
+6. **Every command is a framed request** (`BLE_ConsoleReply.h`; the same on both links):
+   the app writes `@<id> <command line>` (`<id>` = 1–8 lowercase hex digits, one space; the
+   prefix counts toward the device's 511-byte line) and the device answers it with exactly one
+   message `@<id> ok <len>\n<body>` or `@<id> err <code> <len>\n<body>`, optionally preceded by
+   `@<id> out <len>\n<lines>` messages with what the command printed. `ok`/`err` is the
+   executor's verdict; `<code>` is one of `failed`, `bad_request` (a usage error), `unknown_command`,
+   `denied`, `auth_required`, `auth_failed`, `locked_out`, `busy` (not run), `reply_lost` (it ran,
+   its reply could not be delivered), `secure_channel_required`; the form is
+   `console_reply_format` 1 in `versions`, which the app checks once after sign-in. The app
+   takes a message as a reply only when the header parses, the id is outstanding and `<len>`
+   matches; every request has a timeout. Page requests go out one at a time, lines typed in the
+   console at once; the console shows their output and reply bodies without the header.
+   Unsolicited messages (`#NOTIF` cards, the `outble` mirror, `[ble] Session expired …`) carry no
+   header; the plaintext refusal of a device that requires the Secure Channel is framed
+   (`err secure_channel_required`). In plaintext mode the device splits `out` batches to fit one
+   notification and answers a reply that does not fit with `err reply_lost`, never a cut one.
+7. **Log in** (required by default): `login <user> <pass>` (a value with a space goes in double
+   quotes; the tokenizer has no escapes). It answers `ok [ble] Login successful. User: <u>`
+   (with ` (admin)` for an admin), `err auth_failed [ble] Authentication failed.`,
+   `err locked_out [ble] Login locked out. Retry in N seconds.`, or `err failed` with the
+   device's reason when it could not check it (its account store) or the connection changed
+   during the login; any command before login `err auth_required`; an idle session ends with
+   the unsolicited `[ble] Session expired …` (matched at the start of a line). The app shows
+   the failure, lockout and expiry in the login dialog (no login is attempted while a lockout
+   runs).
+8. A failed command's body is the device's text — `Error: …`, `Usage: …`,
+   `Unknown command: <verb>` (JSON commands: `"ok":false` / `"success":false`). The app shows
+   that reason; `denied` (`Error: Admin access required …`) raises a role notice; an unknown
+   command greys out that verb; `busy` (not run) is retried once for a page request; `reply_lost`
+   is never retried and is shown as "the command ran but its reply was lost" (a polled read just
+   asks again on its next poll).
 
 ### BLE contract (Command service)
 
 | Role | UUID | Properties |
 |------|------|-----------|
-| Command service | `12345678-…-cdef0` | — |
-| REQUEST | `12345678-…-cde01` | Write / Write-No-Response — commands **or** secure frames |
-| RESPONSE | `12345678-…-cde02` | Notify (CCCD `0x2902`) — replies **or** secure frames |
-| STATUS | `12345678-…-cde03` | Read (JSON, always plaintext) |
+| Command service | `b7e10100-6f7d-4b2e-a8c4-3d9f5021c6a0` | — (the app scans for it) |
+| REQUEST | `b7e10101-…` | Write / Write-No-Response — request lines **or** secure frames |
+| RESPONSE | `b7e10102-…` | Notify (CCCD `0x2902`) — replies **or** secure frames |
+| STATUS | `b7e10103-…` | Read (JSON, always plaintext) |
 
-The optional **Data service** (`…-cdef1`) is ignored. Standard **Device Information**
-(`0x180A`) is read after connecting (firmware/model/manufacturer — shown in the **Device**
-menu).
+HardwareOne's ids share the private base `b7e1XXXX-6f7d-4b2e-a8c4-3d9f5021c6a0` (before
+firmware 1.0 the console was `12345678-…-cdef0`). Firmware 1.0 has no data service (`blestream`
+and `bleevent` are gone). Standard **Device Information**
+(`0x180A`) is read after connecting (firmware/model/manufacturer — shown on the Devices page's
+connection card; on the phone link the firmware and model come from the stream's INFO record).
 
 ### Secure channel (optional app-layer encryption)
 
@@ -185,16 +241,22 @@ characteristics as opaque binary:
   (`blesecret <pass>` then `blesecure on`). The app runs the handshake right after
   subscribing — the console shows a **"securing"** phase, then `Secure channel established`.
 - `login` and all commands run **inside** the encrypted channel.
+- On the phone link the console is already encrypted by the link, so this setting is not used
+  there.
+- HELLO and HELLO_ACK carry the channel version (1). A device of another version refuses the
+  HELLO with REJECT 0x04, which the app shows as "the app and firmware speak different console
+  channel versions; update" — never as a wrong passphrase.
 - Implemented in
   [`SecureChannel.kt`](app/src/main/java/com/hardwareone/console/security/SecureChannel.kt);
   the byte-for-byte wire contract + interop test vectors are in
-  [`docs/SECURE_CHANNEL_V1.md`](docs/SECURE_CHANNEL_V1.md). The crypto is unit-tested and
-  verified against the firmware's libsodium implementation.
+  [`docs/SECURE_CHANNEL_V1.md`](docs/SECURE_CHANNEL_V1.md). The crypto is unit-tested against
+  the firmware's own vector file (`SecureChannelFixtureTest`).
 
 > **Replies & truncation:** in **secure** mode the firmware chunks replies into multiple
 > encrypted frames and the app **reassembles** the stream, so long output arrives intact.
 > In **plaintext** mode a reply is one notification of up to `MTU − 3` bytes and longer
-> output is truncated by the firmware. With more than one client connected the firmware
+> output is truncated by the firmware; its `<len>` then does not match, so the app shows what
+> arrived and the request runs into its timeout. With more than one client connected the firmware
 > encrypts **per-connection** (secure) or prefixes `"[ble conn:<id>] "` (plaintext).
 
 ---
@@ -207,46 +269,91 @@ The app opens on the **Devices** page. A header toggle flips between **Devices**
 ### Devices
 
 1. **SCAN** finds devices advertising the Command service UUID (by UUID, not name);
-   **RECONNECT** re-opens the last device.
+   **RECONNECT** re-opens the last device. The device only advertises it while its app
+   console runs: start it on the device with `openconsole` (`bleautostart on` keeps it on at
+   boot). `openble` alone does not start the console server. An empty scan says so.
 2. Tap a device to connect. The connection card shows each step (discover → MTU →
-   subscribe → [securing →] ready) and, once connected, the device's **battery**.
+   subscribe → [securing →] ready) and, once connected, the device's **battery**, and whether
+   the link is direct or the phone link.
 3. **DISCONNECT** drops the link.
+4. **HardwareOne (via phone link)** appears while the phone link is up: tap it to run the console
+   over the link (a direct connection is ended first; SCAN or a direct connect lets the link's
+   console go again). If the device does not offer its console, the card says why. With
+   **Open the console when the phone link is up** on (the phone link page, on by default) this
+   happens by itself. **DETACH CONSOLE** lets the console go; the link and its relay stay up.
+   RECONNECT and the widget's tap use the link when it offers the console.
+
+### Phone link (⚙ → BLE relay pipe)
+
+1. On the device, as a super admin on its serial console or OLED, run `phone pair new`. It shows a
+   16-symbol code once and keeps pairing open for 3 minutes. For the console over the link, also
+   run `bleconsole on`. (Alternative, relay only: `phone secret <passphrase>`, then `openphone` and
+   `phone pair` while the phone advertises.)
+2. On the phone, enter the code (dashes, spaces and case do not matter) or the passphrase, and for
+   the relay the device's AI base URL as the one approved destination. Tap **Start**.
+3. The **Relay** switch turns the relay on and off without stopping the link. The page also shows
+   the console's state, background-operation hints and endpoint-free diagnostics. On the device,
+   `phone status` and `relay status` show its side. Details in
+   [docs/BLE_RELAY_PIPE.md](docs/BLE_RELAY_PIPE.md).
 
 ### Console
 
 1. **Log in** — the **LOGIN** button opens a dialog (password masked on screen and in the
    log), or type `login <user> <pass>`. Tick **Remember** to save the credentials
-   (biometric/PIN-gated, hardware-Keystore-encrypted) and auto-login next time.
+   (biometric/PIN-gated, hardware-Keystore-encrypted) and auto-login next time. On the phone
+   link each console stream starts signed out, and auto-login runs on every reopen.
 2. Type commands (e.g. `help`, `whoami`) and press **SEND** / the keyboard's send key.
-3. The header row packs the controls — the **Devices / Console** toggle, **Console ▾**
-   (*Save log* / *Clear log*), **Device ▾**, and **⚙** (Settings) — with the status line
-   (online as `<user>`, secure y/n) on the second row.
+3. The header row packs the controls — the page switcher (**Devices ▾**, which names the current
+   page, and **Console ▾** with *Save log* / *Clear log*), the notification bell and **⚙**
+   (Settings) — with the status line (online as `<user>`, plus `(admin)` for an admin, secure
+   y/n) on the second row.
+4. A command the device refuses shows the device's reason on the page that sent it. A refusal for
+   the account's role raises a banner ("Needs an admin", "Needs a super admin", "View-only
+   account"); sign in with such an account to do it.
 
-### Device ▾ — drill-in pages
+### Devices ▾ — drill-in pages
 
-When connected, **Device ▾** opens the device tools:
+When logged in, **Devices ▾** opens the device tools:
 
 - **Status page** — a polled health/connectivity view (firmware, IP, uptime, I²C device
   list, LLM state, …) with a battery card; first load shows a spinner, then refreshes
-  silently. See [docs/DEVICE_STATUS.md](docs/DEVICE_STATUS.md).
-- **Sensors** — per-sensor cards from `sensors json`, per-sensor settings (`controls json`)
-  and documented actions; the gamepad renders a **live graphical visualizer** (joystick +
-  buttons), like the web/G2 UI. See [docs/SENSORS_DESIGN.md](docs/SENSORS_DESIGN.md).
-- **LLM chat** — on-device LLM over BLE: pick/load a model, send a prompt, and watch the
+  silently. ESP-NOW and MQTT show "Start at boot" beside their live state. See
+  [docs/DEVICE_STATUS.md](docs/DEVICE_STATUS.md).
+- **Sensors** — per-sensor cards from `sensors json`, per-sensor settings (`controls json`;
+  each row is set with its own `cmd`, and a row without one is read-only) and documented
+  actions; the gamepad renders a **live graphical visualizer** (joystick + buttons), like the
+  web/G2 UI. Opening and closing sensors needs an admin on firmware 1.0. See
+  [docs/SENSORS_DESIGN.md](docs/SENSORS_DESIGN.md).
+- **LLM chat** — on-device LLM over BLE: pick/load a model (from `llmmodels json` schema 2,
+  loaded by its `id`; unavailable models are listed greyed out), send a prompt, and watch the
   reply **stream token-by-token**; **Stop**, **Retry**, and **Clear** (which also resets the
   device-side conversation).
 - **Files** — a file browser over BLE: list directories with storage usage, view text files,
   **upload** files from the phone (chunked, base64 over the secure channel), and create /
   rename / delete (each action gated by the firmware's per-entry permission bits). Requires
-  the **Secure Channel** and an **admin** login. Large media (> 256 KB) is steered to the web.
+  the **Secure Channel** (or the phone link) and an **admin** login. Large media (> 256 KB) is
+  steered to the web.
 - **OTA update** — imports a local `.hw1ota` bundle through Android's system picker and performs the
-  complete signed update over the **Secure Channel** with a **superadmin** login. The app does not
+  complete signed update over the **Secure Channel** or the phone link with a **superadmin** login. The app does not
   download releases, open external links, join the recovery AP during the normal path, or request
   storage permission; OTA uses no network access. HardwareOne re-verifies the manifest, ESP image signature, digest,
   board/layout, downgrade policy, and power safety. Transfer uses exact-offset binary frames in
   three-frame bursts with device checkpoints, per-member size/SHA-256 contracts, and partial cleanup
-  on cancellation; the app then reconnects and monitors probation.
-- **Read status**, **Sync clock**, or **Reconnect** when disconnected.
+  on cancellation; the app then reconnects and monitors probation. The recovery fallback
+  password (`otapin`) is set on the USB serial console only; the device refuses it over Bluetooth,
+  so the app no longer offers to set it.
+- **R1 Health** — the ring's status (`ring health json`), health logging on/off, and the newest
+  health log found on the device. A log sealed by capture encryption cannot be read over
+  Bluetooth; the page says how to export a readable copy.
+- **ESP-NOW** — paired devices and the mesh (peers online / connecting / offline), per-device chat,
+  remote commands (sent exactly as typed, ending in one result: the output, or Busy, Refused, No
+  answer or No result), the peer's files, its metadata, and **Unpair** / **Revoke** (super admin;
+  Unpair removes everything the gateway stored about the device). Messages and remote results need
+  an admin login. Every device in a mesh must run firmware 1.0. The bond page is experimental.
+- **Automations** (run, trigger, enable, the scheduler switch), **Maps**, **Camera**,
+  **Microphone** and **Device settings** (each row set with the command `controls json` names for
+  it).
+- **Sync clock** sets the device's time from the phone.
 
 ---
 
@@ -282,7 +389,11 @@ app/src/main/
 │   ├── ble/
 │   │   ├── BleConstants.kt       UUIDs + limits
 │   │   ├── ConnectionState.kt    connection phases + DeviceInfo / DiscoveredDevice / Capture
-│   │   ├── BleManager.kt         GATT state machine; secure-channel framing; off-console capture
+│   │   ├── BleManager.kt         the console's link (direct GATT client or phone link); secure-channel framing
+│   │   ├── ConsoleCore.kt        link-independent console: request ids/timeouts, captures, sign-in tracking, cards, watchdog
+│   │   ├── ConsoleReply.kt       `@<id> ok|err|out <len>` header parsing and err codes (BLE_ConsoleReply.h)
+│   │   ├── CommandReply.kt       reply body rules: failure reasons, role refusals, session notices, tokens
+│   │   ├── PhoneLinkConsole.kt   the console on the phone link's console stream
 │   │   ├── DeviceStatus.kt       `status json` model (connectivity, LLM, …)
 │   │   ├── I2cDevice.kt          `devices json` model
 │   │   ├── SensorSnapshot.kt     `sensors json` model
@@ -290,11 +401,14 @@ app/src/main/
 │   │   ├── BatteryInfo.kt        `batterystatus json` model
 │   │   ├── LlmModels.kt          LLM status / result / chat-message models
 │   │   └── FileModels.kt         file-browser models (listing/stats/read/write + perms)
-│   ├── pipe/                     BLE relay pipe (P4 → BLE → opaque TCP → VPN → relay; TLS end to end)
-│   │   ├── PipeWire.kt           v1 UUIDs, opcodes, errors, limits (V/P), little-endian helpers, byte ring
+│   ├── pipe/                     phone link: relay pipe (P4 → BLE → opaque TCP → VPN → relay; TLS end to end) + console stream
+│   │   ├── PipeWire.kt           UUIDs, opcodes, flags, errors, limits (V/P), little-endian helpers, byte ring
 │   │   ├── PipeSecureChannel.kt  HW1-PIPE-v1 initiator (X25519/HKDF/ChaCha20-Poly1305, unsigned counters)
-│   │   ├── PipeSecret.kt         passphrase entry rules (as `phonepipesecret`) + PBKDF2 PSK
-│   │   ├── PipeSession.kt        pure bounded protocol + stream state owner (phone role)
+│   │   ├── PipeSecret.kt         link secret entry rules (pairing code or `phone secret` passphrase) + PBKDF2 PSK
+│   │   ├── PipePairCode.kt       the device's 16-symbol pairing code (check symbol, canonical form)
+│   │   ├── PipeSession.kt        pure bounded protocol + stream state owner (phone role; 2 relay slots + console)
+│   │   ├── PipeRecords.kt        console stream records (INFO/TEXT/BLOB/CARD/…, COMMAND/BINARY)
+│   │   ├── PipeConsole.kt        the console stream endpoint (state, events, queued commands)
 │   │   ├── PipeTarget.kt         OPEN destinations; canonical URL → target matching the firmware
 │   │   ├── PipeEngine.kt         one session: handshake, one notification outstanding, teardown, stream sockets
 │   │   ├── PipeNetwork.kt        VPN-network DNS + one bound TCP connect
@@ -303,7 +417,7 @@ app/src/main/
 │   │   ├── PipeAttPolicy.kt      ATT request decision table (no bonding, plain permissions)
 │   │   ├── PipeCooldown.kt       global 30 s authentication cooldown
 │   │   ├── PipeConfig.kt         approved destination record (+ migration of the bonded-design record)
-│   │   ├── PipeStore.kt          pipe passphrase + destination (separate Keystore keys), enabled flag
+│   │   ├── PipeStore.kt          link secret + destination (separate Keystore keys), enabled, relay, console auto-attach
 │   │   ├── PhonePipe.kt          process-wide status, wording + intents
 │   │   └── PhonePipeService.kt   foreground service, boot/update receiver, runtime (PSK, VPN, wake lock)
 │   ├── security/
@@ -314,7 +428,7 @@ app/src/main/
 │   └── ui/
 │       ├── ConsoleViewModel.kt   flows → pages; captures, command echo, masking, store facades
 │       ├── UiCommon.kt           page toggle + shared buttons / spinner / battery glyph / status
-│       ├── DevicesScreen.kt      pairing/selection page (scan, connect, battery)
+│       ├── DevicesScreen.kt      selection page (scan, connect, battery, phone link console)
 │       ├── ConsoleScreen.kt      Compose console (responsive + tabletop; Console/Device menus)
 │       ├── StatusScreen.kt       polled device-status page (+ battery card)
 │       ├── SensorsScreen.kt      per-sensor cards, settings, documented actions
@@ -323,7 +437,7 @@ app/src/main/
 │       ├── LlmChatScreen.kt      on-device LLM chat (streamed replies, load/stop/retry/clear)
 │       ├── FilesScreen.kt        BLE file browser (browse/view/upload/manage + picker)
 │       ├── SettingsScreen.kt     appearance · pipe entry · credentials · logs · secure channel
-│       ├── PhonePipeScreen.kt    BLE relay pipe: start/stop, passphrase + destination, background, diagnostics
+│       ├── PhonePipeScreen.kt    phone link: start/stop, relay switch, console, secret + destination, background, diagnostics
 │       ├── SavedLogsScreen.kt    encrypted saved-log list (+ storage info)
 │       ├── LogViewerScreen.kt    decrypted viewer + plaintext export
 │       ├── FoldPosture.kt        Jetpack WindowManager → fold posture
@@ -331,8 +445,9 @@ app/src/main/
 │       └── theme/Theme.kt        light/dark "glassmorphism" Material3 theme
 ├── res/  (+ res/values-night/)  adaptive icon, strings, day/night window themes
 └── test/ …/security/            SecureChannel unit tests + interop vectors
-    …/pipe/                       pipe wire/stream/flow, exhaustion, engine + routes, targets (stage-4 rebuild pending)
-docs/BLE_RELAY_PIPE.md            BLE relay pipe (stage 4): contract, setup, recovery, qualification checklist
+    …/ble/                        reply rules, phone link console, settings commands, status / ESP-NOW / LLM / health models
+    …/pipe/                       pipe wire/stream/flow, console, pairing code, engine + routes, targets; firmware v2 fixtures
+docs/BLE_RELAY_PIPE.md            phone link / BLE relay pipe: contract, console stream, setup, recovery, qualification
 docs/SECURE_CHANNEL_V1.md         the secure-channel wire contract (app ↔ firmware)
 docs/DEVICE_STATUS.md             status-page data contract
 docs/SENSORS_DESIGN.md            sensors-page design + per-sensor actions
@@ -344,8 +459,10 @@ docs/SENSORS_DESIGN.md            sensors-page design + per-sensor actions
 
 - **Confidentiality:** the console link can be **app-layer encrypted** (Secure Channel v1 — X25519
   + ChaCha20-Poly1305; see §5), using **no BLE pairing/bonding** — so the console creates no
-  OS-level bonds to manage or leak. (The optional BLE relay pipe creates no bond either: its link
-  is protected by its own app-layer channel, HW1-PIPE-v1, keyed by a separate pipe passphrase.)
+  OS-level bonds to manage or leak. (The optional phone link creates no bond either: it is
+  protected by its own app-layer channel, HW1-PIPE-v1, keyed by a separate link secret, a pairing
+  code or a passphrase, and the console it carries is encrypted by that channel. The app never
+  shows the stored secret, only its kind.)
   Without a passphrase the link is plaintext (the device's
   default). `login` is required either way (authorization), on top of encryption
   (confidentiality). If cleartext ever appears on a link that should be encrypted, the app
@@ -353,7 +470,8 @@ docs/SENSORS_DESIGN.md            sensors-page design + per-sensor actions
 - **Credentials at rest:** a saved login password is encrypted with a **hardware Keystore**
   key (StrongBox/TEE) gated by **biometric/PIN**; the channel passphrase uses a non-auth
   Keystore key (encrypted at rest, read automatically at connect). Passwords are **masked**
-  in the on-screen log, and the password field uses a no-suggestions keyboard.
+  in the on-screen log, and the password field uses a no-suggestions keyboard. Debug logging
+  names credential-carrying commands (`login`, the ESP-NOW relay commands) by their verb only.
 - **Saved logs** are encrypted on device (Keystore envelope; biometric/PIN to open) in
   app-private storage. Plaintext only leaves via an explicit **Export**.
 - **`FLAG_SECURE`** (always on, not user-toggleable): blocks screenshots, screen recording,

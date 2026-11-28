@@ -29,8 +29,9 @@ class SecureChannelTest {
 
         fun onHello(hello: ByteArray): ByteArray {
             require(hello[0] == SecureChannel.T_HELLO)
-            val appPub = hello.copyOfRange(1, 33)
-            val appNonce = hello.copyOfRange(33, 49)
+            require(hello.size == 50 && hello[1] == SecureChannel.CHANNEL_VERSION)
+            val appPub = hello.copyOfRange(2, 34)
+            val appNonce = hello.copyOfRange(34, 50)
             val priv = X25519PrivateKeyParameters(random)
             val devPub = priv.generatePublicKey().encoded
             val devNonce = ByteArray(16).also { random.nextBytes(it) }
@@ -42,7 +43,7 @@ class SecureChannelTest {
             val okm = SecureChannel.hkdf(ss + psk, appNonce + devNonce, INFO, 64)
             kC2D = okm.copyOfRange(0, 32)
             kD2C = okm.copyOfRange(32, 64)
-            return byteArrayOf(SecureChannel.T_HELLO_ACK) + devPub + devNonce
+            return byteArrayOf(SecureChannel.T_HELLO_ACK, SecureChannel.CHANNEL_VERSION) + devPub + devNonce
         }
 
         fun onConfirm(confirm: ByteArray): ByteArray? {
@@ -140,6 +141,16 @@ class SecureChannelTest {
             var v = 0L
             for (i in 0 until 8) v = (v shl 8) or (b[off + i].toLong() and 0xff)
             return v
+        }
+    }
+
+    @Test
+    fun aRejectOnAnEstablishedChannelReHandshakesOnceForARenewalAndOtherwiseFails() {
+
+        assertEquals(SecureChannel.RejectAction.REHANDSHAKE, SecureChannel.establishedRejectAction(SecureChannel.REJECT_NO_CHANNEL, spent = false))
+        assertEquals("not in a loop", SecureChannel.RejectAction.FAIL, SecureChannel.establishedRejectAction(SecureChannel.REJECT_NO_CHANNEL, spent = true))
+        for (reason in listOf(SecureChannel.REJECT_NO_PASSPHRASE, SecureChannel.REJECT_AUTH_FAILED, SecureChannel.REJECT_VERSION, 0x7f.toByte())) {
+            assertEquals(SecureChannel.RejectAction.FAIL, SecureChannel.establishedRejectAction(reason, spent = false))
         }
     }
 }

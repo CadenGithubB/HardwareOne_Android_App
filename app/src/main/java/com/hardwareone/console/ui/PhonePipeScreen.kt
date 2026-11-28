@@ -24,9 +24,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +48,12 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.hardwareone.console.R
 import com.hardwareone.console.pipe.PhonePipe
+import com.hardwareone.console.pipe.PipeConsole
+import com.hardwareone.console.pipe.PipeEndKind
+import com.hardwareone.console.pipe.PipeError
+import com.hardwareone.console.pipe.PipeSecureChannel
+import com.hardwareone.console.pipe.PipeStats
+import com.hardwareone.console.pipe.PipeWire
 import com.hardwareone.console.pipe.PipeSecret
 import com.hardwareone.console.pipe.PipeTarget
 import com.hardwareone.console.ui.theme.LocalHwColors
@@ -51,17 +61,19 @@ import com.hardwareone.console.ui.theme.LocalHwColors
 private val PipeCardShape = RoundedCornerShape(14.dp)
 
 /**
- * The BLE relay pipe page: start/stop, the pipe passphrase and the one relay destination, what
- * background operation needs, and endpoint-free diagnostics. The phone only forwards opaque TLS
- * bytes; HardwareOne keeps its own URL, certificate checks and token, so nothing here configures
- * TLS or HTTP. Wording never claims anything about what HardwareOne stored (R12).
+ * The phone link page: start/stop, the relay switch, the link secret (a pairing code from the
+ * device's `phone pair new`, or a passphrase from its `phone secret`), the one relay destination,
+ * what background operation needs, and endpoint-free diagnostics. The phone only forwards opaque
+ * TLS bytes; HardwareOne keeps its own URL, certificate checks and token, so nothing here
+ * configures TLS or HTTP. Wording never claims anything about what HardwareOne stored (R12), and
+ * the secret is never shown, only its kind.
  */
 @Composable
 fun PhonePipeScreen(
     state: PhonePipe.UiState,
     onStart: () -> Unit,
     onStop: () -> Unit,
-    /** Normalised secret bytes from [PipeSecret.normalize]; the receiver wipes them. */
+    /** Normalised secret bytes from [PipeSecret.normalize] (a canonical code or a passphrase); the receiver wipes them. */
     onSaveSecret: (ByteArray) -> Unit,
     onSaveTarget: (String) -> Unit,
     onForget: () -> Unit,
@@ -70,6 +82,8 @@ fun PhonePipeScreen(
     onExportLog: () -> Unit,
     onClearLog: () -> Unit,
     onBack: () -> Unit,
+    /** The account signed in on the link's console (null: signed out, or the console runs elsewhere). */
+    consoleUser: String? = null,
 ) {
     val hw = LocalHwColors.current
     Box(Modifier.fillMaxSize().background(Brush.linearGradient(hw.gradient))) {
@@ -89,12 +103,14 @@ fun PhonePipeScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 PipeStatusCard(state, onStart, onStop)
+                RelayCard(state)
+                ConsoleCard(state, consoleUser)
                 SetupCard(state, onSaveSecret, onSaveTarget, onForget)
                 BackgroundCard(state, onAllowBackground)
                 if (state.running) DiagnosticsCard(state)
                 QualificationLogCard(onExportLog, onClearLog)
                 Text(
-                    "Path: HardwareOne (TLS) ↔ Bluetooth, encrypted with the pipe passphrase ↔ this phone ↔ VPN ↔ home " +
+                    "Path: HardwareOne (TLS) ↔ Bluetooth, encrypted with the link secret ↔ this phone ↔ VPN ↔ home " +
                         "relay. The phone never decrypts TLS, sees no HTTP or token, and connects only to the one approved " +
                         "destination, only through the VPN. A failed stream is never reconnected or replayed.",
                     color = hw.muted,
@@ -132,8 +148,105 @@ private fun PipeStatusCard(state: PhonePipe.UiState, onStart: () -> Unit, onStop
             }
             if (state.coolingDownSeconds > 0) InfoRow("Authentication failed or timed out", "retry in ${state.coolingDownSeconds} s")
         } else if (!state.isConfigured) {
-            Text("Set the passphrase and the destination below before starting.", color = hw.muted, style = MaterialTheme.typography.labelSmall)
+            Text(
+                "Enter the pairing code or passphrase below before starting. The destination is needed for the relay only.",
+                color = hw.muted,
+                style = MaterialTheme.typography.labelSmall,
+            )
         }
+    }
+}
+
+/**
+ * The relay switch, separate from starting and stopping the link: with the relay off the link (and
+ * the console over it) stays up, and HardwareOne stops routing through the phone (its own
+ * status reads "relay off in the app").
+ */
+@Composable
+private fun RelayCard(state: PhonePipe.UiState) {
+    val hw = LocalHwColors.current
+    val context = LocalContext.current
+    SectionCard("Relay") {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Relay HardwareOne's connections", color = hw.onGradient, style = MaterialTheme.typography.bodyMedium)
+            Switch(
+                checked = state.relayEnabled,
+                onCheckedChange = { PhonePipe.setRelayEnabled(context, it) },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = hw.onGradient,
+                    checkedTrackColor = hw.accent,
+                    uncheckedThumbColor = hw.muted,
+                    uncheckedTrackColor = hw.cardBg,
+                ),
+            )
+        }
+        Text(
+            when {
+                !state.relayEnabled -> "Off: the link stays up, but HardwareOne does not route through this phone (it shows \"relay off in the app\")."
+                state.configured?.target == null -> "On, but no destination is approved yet: HardwareOne is told the relay is off until you approve one."
+                else -> "On: HardwareOne may route its AI requests through this phone to the approved destination."
+            },
+            color = hw.muted,
+            style = MaterialTheme.typography.labelSmall,
+        )
+    }
+}
+
+/** The app console on the link's stream: its state and the auto-attach switch (app-side only). */
+@Composable
+private fun ConsoleCard(state: PhonePipe.UiState, user: String?) {
+    val hw = LocalHwColors.current
+    val context = LocalContext.current
+    val console by PhonePipe.console.state.collectAsState()
+    val up = state.running && state.stats.stage == "ready"
+    SectionCard("App console") {
+        val line = when {
+            console == PipeConsole.State.OPEN -> "open" + if (user != null) " (signed in as $user)" else " (signed out)"
+            console == PipeConsole.State.OPENING -> "opening"
+            up && !state.stats.consoleOffered -> "not offered"
+            console == PipeConsole.State.NOT_OFFERED -> "not offered"
+            else -> "off"
+        }
+        InfoRow("Console", line)
+        if (up && !state.stats.consoleOffered) {
+            Text(consoleNotOfferedText(state), color = hw.muted, style = MaterialTheme.typography.labelSmall)
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "Open the console when the phone link is up",
+                color = hw.onGradient,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Switch(
+                checked = state.consoleAuto,
+                onCheckedChange = { PhonePipe.setConsoleAuto(context, it) },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = hw.onGradient,
+                    checkedTrackColor = hw.accent,
+                    uncheckedThumbColor = hw.muted,
+                    uncheckedTrackColor = hw.cardBg,
+                ),
+            )
+        }
+        Text(
+            if (state.consoleAuto) {
+                "On: the app's console attaches to the link whenever HardwareOne offers it, unless you are " +
+                    "connected directly. Detach it on the Devices page; the link and relay stay up."
+            } else {
+                "Off: attach it from the Devices page (\"HardwareOne (via phone link)\")."
+            },
+            color = hw.muted,
+            style = MaterialTheme.typography.labelSmall,
+        )
     }
 }
 
@@ -159,21 +272,32 @@ private fun SetupCard(
     val configured = state.configured
     SectionCard("Pipe setup") {
         if (configured?.hasSecret == true && !changingSecret) {
-            InfoRow("Passphrase", "set")
-            SecondaryButton({ changingSecret = true }, "CHANGE PASSPHRASE")
+            InfoRow(
+                "Link secret",
+                when (configured.secretKind) {
+                    PipeSecret.Kind.CODE -> "pairing code"
+                    PipeSecret.Kind.PASSPHRASE -> "passphrase (relay only)"
+                    null -> "set"
+                },
+            )
+            SecondaryButton({ changingSecret = true }, "CHANGE SECRET")
         } else {
             if (state.secretUnreadable) {
-                Text("The stored passphrase can no longer be read on this phone. Enter it again.", color = hw.danger, style = MaterialTheme.typography.bodySmall)
+                Text("The stored secret can no longer be read on this phone. Enter it again.", color = hw.danger, style = MaterialTheme.typography.bodySmall)
             }
             Text(
-                "Enter the passphrase set on HardwareOne with its serial phonepipesecret command (never over Bluetooth), " +
-                    "following the rules below. A secret stored or restored on HardwareOne any other way may not be enterable " +
-                    "here. It never leaves this phone. Changing it ends the current session.",
+                "On HardwareOne, run phone pair new on its serial console or OLED (super admin): it shows a 16-symbol " +
+                    "pairing code once and opens pairing for 3 minutes. Type the code here (dashes, spaces and case do not " +
+                    "matter). A code from phone pair new gives the relay and (with bleconsole on) the app console.\n\n" +
+                    "Alternatively, set a passphrase there with phone secret <passphrase> (serial or OLED, never over Bluetooth) " +
+                    "and enter the same passphrase here, following the rules below: it gives the relay only. Then run " +
+                    "openphone and phone pair there while this phone is advertising.\n\n" +
+                    "The secret never leaves this phone. Changing it ends the current session.",
                 color = hw.muted,
                 style = MaterialTheme.typography.labelSmall,
             )
-            PassphraseForm(onSave = { secret -> changingSecret = false; onSaveSecret(secret) })
-            if (configured?.hasSecret == true) SecondaryButton({ changingSecret = false }, "KEEP CURRENT PASSPHRASE")
+            SecretForm(onSave = { secret -> changingSecret = false; onSaveSecret(secret) })
+            if (configured?.hasSecret == true) SecondaryButton({ changingSecret = false }, "KEEP CURRENT SECRET")
         }
         val target = configured?.target
         if (target != null && !changingTarget) {
@@ -181,8 +305,8 @@ private fun SetupCard(
             SecondaryButton({ changingTarget = true }, "CHANGE DESTINATION")
         } else {
             Text(
-                "Enter HardwareOne's AI base URL exactly as configured on it (https://…/v1). Only that host and port will be " +
-                    "reachable. Changing it ends streams to the old destination; the secure session stays up.",
+                "For the relay: enter HardwareOne's AI base URL exactly as configured on it (https://…/v1). Only that host " +
+                    "and port will be reachable. Changing it ends streams to the old destination; the secure session stays up.",
                 color = hw.muted,
                 style = MaterialTheme.typography.labelSmall,
             )
@@ -202,8 +326,8 @@ private fun SetupCard(
             title = { Text("Forget the pipe settings?") },
             text = {
                 Text(
-                    "Deletes this phone's pipe passphrase and approved destination, and stops the pipe. Nothing stored on " +
-                        "HardwareOne changes: clear phonepipesecret there if you no longer want it.",
+                    "Deletes this phone's link secret and approved destination, and stops the pipe. Nothing stored on " +
+                        "HardwareOne changes: run phone forget there (and phone secret clear) if you no longer want it.",
                 )
             },
             confirmButton = { TextButton({ confirmForget = false; onForget() }) { Text("FORGET") } },
@@ -213,11 +337,13 @@ private fun SetupCard(
 }
 
 /**
- * A masked passphrase field with the firmware's rules checked as you type (Q6). The text lives
- * only in this composable's memory (never in saved instance state) and is cleared on save.
+ * A masked field for a pairing code or a passphrase, with the firmware's rules checked as you type
+ * (Q6): a valid code in any spelling is saved in its canonical form, anything else must pass the
+ * passphrase rules. The text lives only in this composable's memory (never in saved instance
+ * state) and is cleared on save; the code is never echoed back.
  */
 @Composable
-private fun PassphraseForm(onSave: (ByteArray) -> Unit) {
+private fun SecretForm(onSave: (ByteArray) -> Unit) {
     val hw = LocalHwColors.current
     var text by remember { mutableStateOf("") }
     var visible by remember { mutableStateOf(false) }
@@ -225,7 +351,7 @@ private fun PassphraseForm(onSave: (ByteArray) -> Unit) {
     OutlinedTextField(
         value = text,
         onValueChange = { text = it },
-        label = { Text("Pipe passphrase") },
+        label = { Text("Pairing code or passphrase") },
         singleLine = true,
         shape = PipeCardShape,
         visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
@@ -239,7 +365,11 @@ private fun PassphraseForm(onSave: (ByteArray) -> Unit) {
     )
     when (check) {
         is PipeSecret.Result.Invalid -> Text(check.reason, color = hw.danger, style = MaterialTheme.typography.bodySmall)
-        is PipeSecret.Result.Ok -> Text("${check.bytes.size} bytes", color = hw.muted, style = MaterialTheme.typography.labelSmall)
+        is PipeSecret.Result.Ok -> Text(
+            if (check.kind == PipeSecret.Kind.CODE) "Valid pairing code" else "Passphrase · ${check.bytes.size} bytes (relay only)",
+            color = hw.muted,
+            style = MaterialTheme.typography.labelSmall,
+        )
         null -> {}
     }
     PrimaryButton(
@@ -251,7 +381,7 @@ private fun PassphraseForm(onSave: (ByteArray) -> Unit) {
             }
         },
         enabled = check is PipeSecret.Result.Ok,
-        text = "SAVE PASSPHRASE",
+        text = "SAVE SECRET",
     )
 }
 
@@ -352,8 +482,10 @@ private fun QualificationLogCard(onExport: () -> Unit, onClear: () -> Unit) {
 private fun DiagnosticsCard(state: PhonePipe.UiState) {
     val s = state.stats
     SectionCard("Diagnostics") {
-        // The same session id HardwareOne prints on line 1 of `phonepipe stats`.
+        // The same session id HardwareOne prints as corr= in `relay status`.
         InfoRow("Session id (corr)", s.corr ?: "—")
+        InfoRow("Relay announced", if (s.relayOn) "on" else "off")
+        InfoRow("Console (device offers / open)", "${if (s.consoleOffered) "yes" else "no"} / ${if (s.consoleOpen) "yes" else "no"}")
         InfoRow("ATT MTU / inner frame", if (s.mtu > 0) "${s.mtu} / ${s.frame}" else "—")
         InfoRow("Sessions", s.sessions.toString())
         InfoRow("Live streams", s.liveStreams.toString())
@@ -361,10 +493,13 @@ private fun DiagnosticsCard(state: PhonePipe.UiState) {
         InfoRow("Frames in / out", "${s.framesIn} / ${s.framesOut}")
         InfoRow("Bytes to relay / to device", "${s.bytesDown} / ${s.bytesUp}")
         s.lastOpenOkMs?.let { InfoRow("Last OPEN → OPEN_OK", "$it ms") }
-        if (s.refused.isNotEmpty()) InfoRow("Refused (OPEN_ERR)", s.refused.entries.joinToString { "${it.key.name.lowercase()}×${it.value}" })
-        if (s.resets.isNotEmpty()) InfoRow("Stream resets", s.resets.entries.joinToString { "${it.key.name.lowercase()}×${it.value}" })
+        if (s.refused.isNotEmpty()) InfoRow("Refused (OPEN_ERR)", s.refused.entries.joinToString { "${it.key.label}×${it.value}" })
+        if (s.resets.isNotEmpty()) InfoRow("Stream resets", s.resets.entries.joinToString { "${it.key.label}×${it.value}" })
+        InfoRow("Capabilities (common / device)", if (s.caps != 0L || s.deviceCaps != 0L) "${capsText(s.caps)} / 0x${s.deviceCaps.toString(16)}" else "—")
         s.lastEnd?.let { kind ->
-            InfoRow("Last session end", kind.name.lowercase() + (s.lastError?.let { " · ${it.name.lowercase()} (${it.code})" } ?: ""))
+            InfoRow("Last session end", kind.name.lowercase() + lastErrorText(s).let { if (it != null) " · $it" else "" })
+            if (kind == PipeEndKind.VERSION) InfoRow("Meaning", channelVersionText(s))
+            else s.lastErrorCode?.let { code -> PipeError.userText(code)?.let { InfoRow("Meaning", it) } }
         }
         s.lastOpenErrMs?.let { InfoRow("Last OPEN → OPEN_ERR", "$it ms") }
         if (s.peerResets > 0 || s.peerCloses > 0) InfoRow("Ended by HardwareOne (RESET / CLOSE)", "${s.peerResets} / ${s.peerCloses}")
@@ -372,4 +507,29 @@ private fun DiagnosticsCard(state: PhonePipe.UiState) {
             InfoRow("Stale callbacks dropped (engine / retired server)", "${s.staleCallbacks} / ${state.droppedCallbacks}")
         }
     }
+}
+
+/** The last end's code as the firmware names it (`must-understand (19)`, `other (42)`), or null. */
+internal fun lastErrorText(s: PipeStats): String? {
+    val code = s.lastErrorCode ?: s.lastError?.code ?: return null
+    if (code == 0 && s.lastError == null) return null
+    return "${PipeError.labelOf(code)} ($code)"
+}
+
+/**
+ * The outer channel version refusal (REJECT `05 04 <version>`, or a HELLO_ACK of another version):
+ * what each side speaks, when the device said so. Never a wrong pairing code or passphrase.
+ */
+internal fun channelVersionText(s: PipeStats): String {
+    val device = s.deviceChannelVersion?.let { "HardwareOne speaks $it, " } ?: ""
+    return "Phone link channel version mismatch (${device}this app ${PipeSecureChannel.CHANNEL_VERSION}): update the app or the firmware"
+}
+
+/** The common capability word with its known bits named, e.g. `0x3 (relay, console)`. */
+internal fun capsText(caps: Long): String {
+    val names = buildList {
+        if (caps and PipeWire.CAP_RELAY != 0L) add("relay")
+        if (caps and PipeWire.CAP_CONSOLE != 0L) add("console")
+    }
+    return "0x${caps.toString(16)}" + if (names.isEmpty()) "" else names.joinToString(", ", " (", ")")
 }

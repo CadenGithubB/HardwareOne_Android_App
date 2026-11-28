@@ -107,14 +107,15 @@ data class Waypoint(
 
 /** Scraper for the plain-text `waypoint list` reply. */
 object WaypointText {
-    // "Waypoints (3/16):"
+    // "Waypoints (3/16):" — over BLE stamped by the executor as "OK: Waypoints (3/16):".
     private val header = Regex("""^Waypoints \((\d+)/(\d+)\):\s*$""")
 
     // "  4*: Home (40.61234, -74.10456)"
     private val row = Regex("""^\s*(\d+)(\*)?:\s(.*)\s\((-?\d+(?:\.\d+)?),\s(-?\d+(?:\.\d+)?)\)\s*$""")
 
     /** Returns the active count, or null if [line] isn't the list header. */
-    fun parseHeader(line: String): Int? = header.find(line.trim())?.groupValues?.get(1)?.toIntOrNull()
+    fun parseHeader(line: String): Int? =
+        header.find(CommandReply.stripOk(line.trim()))?.groupValues?.get(1)?.toIntOrNull()
 
     fun parseRow(line: String): Waypoint? {
         val m = row.find(line) ?: return null

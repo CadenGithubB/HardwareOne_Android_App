@@ -23,9 +23,18 @@ import kotlinx.coroutines.flow.update
  * (never in the notification or logs).
  */
 object PhonePipe {
-    /** What is stored. [target] is the display form of the approved destination. */
-    data class Configured(val target: String?, val hasSecret: Boolean, val lastAuthenticatedAt: Long) {
-        val complete: Boolean get() = target != null && hasSecret
+    /**
+     * What is stored. [target] is the display form of the approved destination (needed for the
+     * relay only); [secretKind] says whether the secret is a pairing code or a passphrase (never
+     * its value). The link runs with a secret alone.
+     */
+    data class Configured(
+        val target: String?,
+        val hasSecret: Boolean,
+        val lastAuthenticatedAt: Long,
+        val secretKind: PipeSecret.Kind? = null,
+    ) {
+        val complete: Boolean get() = hasSecret
     }
 
     data class UiState(
@@ -49,11 +58,17 @@ object PhonePipe {
         val batteryUnrestricted: Boolean? = null,
         /** Battery "Restricted": Android stops the pipe in the background. */
         val backgroundRestricted: Boolean? = null,
-        /** A passphrase is stored but cannot be read (e.g. its Keystore key is gone): enter it again. */
+        /** A secret is stored but cannot be read (e.g. its Keystore key is gone): enter it again. */
         val secretUnreadable: Boolean = false,
         /** GATT callbacks dropped because they reached a retired or replaced server instance. */
         val droppedCallbacks: Long = 0,
+        /** The relay switch as stored (RELAY_ON also needs a destination). */
+        val relayEnabled: Boolean = true,
+        /** "Open the console when the phone link is up" as stored ([PipeStore.consoleAuto]). */
+        val consoleAuto: Boolean = true,
     ) {
+        /** What the device is told: relay on with a destination saved. */
+        val relayOn: Boolean get() = relayEnabled && configured?.target != null
         val isConfigured: Boolean get() = configured?.complete == true
     }
 
@@ -62,6 +77,12 @@ object PhonePipe {
      * save never interleave inside the Keystore, and a Keystore failure becomes an error, not a crash.
      */
     private val storeIo = Executors.newSingleThreadExecutor { r -> Thread(r, "hw1-pipe-store").apply { isDaemon = true } }
+
+    /**
+     * A Forget whose store wipe has not run yet on [storeIo]: until it has, the service treats the
+     * pipe as unconfigured, so a start in that window cannot load the secret being forgotten.
+     */
+    internal val forgetPending = java.util.concurrent.atomic.AtomicInteger(0)
 
     internal fun storeWrite(block: () -> Unit) {
         storeIo.execute {
@@ -73,6 +94,13 @@ object PhonePipe {
             }
         }
     }
+
+    /**
+     * The app console carried by the phone link (slot 2). Off by default (CONSOLE_WANTED 0): the
+     * console screen's [com.hardwareone.console.ble.BleManager] wants it while it runs the console
+     * on the link. See [PipeConsole] for its API and threading.
+     */
+    val console = PipeConsole()
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -92,7 +120,12 @@ object PhonePipe {
             val store = PipeStore(app)
             val view = runCatching { configuredView(store) }.getOrNull()
             val unreadable = view?.hasSecret == false && store.hasSecret()
-            update { if (it.running) it else it.copy(configured = view, secretUnreadable = unreadable) }
+            val relay = store.relayEnabled
+            val consoleAuto = store.consoleAuto
+            update {
+                if (it.running) it.copy(relayEnabled = relay, consoleAuto = consoleAuto)
+                else it.copy(configured = view, secretUnreadable = unreadable, relayEnabled = relay, consoleAuto = consoleAuto)
+            }
             if (store.enabled && view?.complete == true && missingBlePrerequisite(app) == null) {
                 // BOOT, not START: the service re-checks `enabled`, so a racing STOP is never undone.
                 startForeground(app, Intent(app, PhonePipeService::class.java).setAction(PhonePipeService.ACTION_BOOT))
@@ -103,9 +136,9 @@ object PhonePipe {
     /** What is stored; a secret counts only if it can still be read. Keystore work: not on the main thread. */
     internal fun configuredView(store: PipeStore): Configured? {
         val target = store.config()?.target?.display()
-        val hasSecret = store.secret()?.let { it.fill(0); true } ?: false
-        if (target == null && !hasSecret) return null
-        return Configured(target, hasSecret, store.lastAuthenticatedAt)
+        val kind = store.secret()?.let { s -> PipeSecret.kindOf(s).also { s.fill(0) } }
+        if (target == null && kind == null) return null
+        return Configured(target, kind != null, store.lastAuthenticatedAt, kind)
     }
 
     fun refreshBattery(context: Context) {
@@ -142,7 +175,7 @@ object PhonePipe {
             return
         }
         if (!state.value.isConfigured) {
-            update { it.copy(error = "Set the pipe passphrase and the destination first.") }
+            update { it.copy(error = "Enter the pairing code or passphrase first.") }
             return
         }
         startForeground(context, Intent(context, PhonePipeService::class.java).setAction(PhonePipeService.ACTION_START))
@@ -174,6 +207,29 @@ object PhonePipe {
             update { it.copy(error = null, configured = configuredView(store), secretUnreadable = false) }
             reload(app)
         }
+    }
+
+    /**
+     * The relay switch. A running link stays up: the device is told at once (LINK_STATE) and, while
+     * it is off, stops routing through the phone ("relay off in the app" on HardwareOne).
+     */
+    fun setRelayEnabled(context: Context, on: Boolean) {
+        val app = context.applicationContext
+        update { it.copy(relayEnabled = on) }
+        storeWrite {
+            PipeStore(app).relayEnabled = on
+            reload(app)
+        }
+    }
+
+    /**
+     * "Open the console when the phone link is up". App-side only: the device is not told, and a
+     * console already attached stays attached (Detach console lets it go).
+     */
+    fun setConsoleAuto(context: Context, on: Boolean) {
+        val app = context.applicationContext
+        update { it.copy(consoleAuto = on) }
+        storeWrite { PipeStore(app).consoleAuto = on }
     }
 
     /** Replaces the approved destination. A running pipe keeps its channel and ends streams to the old one. */
@@ -226,18 +282,25 @@ object PhonePipe {
         val st = s.stats
         return when {
             !s.running -> s.error ?: if (!s.isConfigured) "Off · not configured" else "Off"
-            s.secretUnreadable -> "Enter the pipe passphrase again (the stored one cannot be read)"
+            s.secretUnreadable -> "Enter the pairing code or passphrase again (the stored one cannot be read)"
+            // The outer channel's version byte (REJECT 05 04): never a wrong secret, no cooldown.
+            st.lastEnd == PipeEndKind.VERSION && st.stage != "ready" -> "The app and HardwareOne speak different phone link channel versions: update the app or the firmware"
+            st.lastError == PipeError.UNSUPPORTED_VERSION && st.stage != "ready" -> "HardwareOne speaks another phone link version: update the app or the firmware"
+            // A must-understand bit (19), from either side: this app is older than the firmware.
+            st.lastError == PipeError.MUST_UNDERSTAND && st.stage != "ready" -> PipeError.userText(PipeError.MUST_UNDERSTAND.code)!!
             s.paused != null -> "Paused · ${s.paused}"
             s.bluetoothOn == false -> "Paused · Bluetooth off"
             !s.isConfigured -> "Not configured"
             st.stage == "ready" -> {
                 // Local readiness until the P4 shows progress with its first OPEN (FW-3).
                 val base = when {
+                    !s.relayOn -> "Linked · relay off in the app"
                     st.opens == 0 -> "Ready (phone side)"
                     st.liveStreams == 0 -> "Ready"
                     else -> "Ready · ${st.liveStreams} stream${if (st.liveStreams == 1) "" else "s"}"
                 }
-                if (s.vpnAvailable == false || s.networkPermission == false) "$base · relay network unavailable" else base
+                val console = if (st.consoleOpen) " · console open" else ""
+                if (s.relayOn && (s.vpnAvailable == false || s.networkPermission == false)) "$base$console · relay network unavailable" else "$base$console"
             }
             st.stage == "secure" -> "Secure channel up"
             st.stage == "handshake" -> "Authenticating"

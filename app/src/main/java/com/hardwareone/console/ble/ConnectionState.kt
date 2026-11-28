@@ -52,6 +52,8 @@ data class DeviceInfo(
     val firmware: String? = null,
     val model: String? = null,
     val manufacturer: String? = null,
+    /** The console runs over the phone link's console stream; [address] is then empty (never shown). */
+    val viaLink: Boolean = false,
 )
 
 /** A line destined for the on-screen console, tagged for colouring. */
@@ -60,10 +62,49 @@ data class BleMessage(val text: String, val kind: Kind) {
 }
 
 /**
- * The assembled reply to a captured command (one diverted off the console), keyed by [tag].
- * [text] is the raw reply body; [timedOut] is true when nothing came back in time.
+ * The reply to a captured command (one diverted off the console), keyed by [tag]: the body of
+ * its framed `ok`/`err` reply. [timedOut] is true when nothing came back in time (or the request
+ * could not be sent, or its session ended). A command the device refused with a text body has an
+ * empty [text] and [failure] set; a refusal with a JSON body (`{"success":false,…}`) keeps the
+ * JSON in [text] for the page to read, as before. [code] is the err code (null for `ok`).
+ * [binary] is the raw body of a `fileread … bin` window that came with this reply (never decoded).
  */
-data class Capture(val tag: String, val text: String, val timedOut: Boolean)
+data class Capture(
+    val tag: String,
+    val text: String,
+    val timedOut: Boolean,
+    /** The first line of the device's text refusal (`Error: …`, `Usage: …`, `Unknown command: …`). */
+    val failure: String? = null,
+    val code: String? = null,
+    val binary: ByteArray? = null,
+)
 
-/** Bytes transferred over the current BLE link this session (raw GATT payloads). */
+/**
+ * The outcome of a checked command ([ConsoleCore.sendForVerdict]).
+ * [line] is the first line of its framed reply's body, or the whole JSON object when JSON was
+ * expected; null when no reply came in time ([timedOut]). [lines] is every line the command
+ * printed (its `out` messages), then its reply body's lines. [ok] is the executor's verdict
+ * (null without a reply) and [code] the err code.
+ */
+data class CommandVerdict(
+    val line: String?,
+    val lines: List<String>,
+    val timedOut: Boolean,
+    val ok: Boolean? = null,
+    val code: String? = null,
+) {
+    /** The device answered and refused the command (its executor said err). */
+    val refused: Boolean get() = ok == false
+
+    /**
+     * The command ran but its reply could not be delivered (`err reply_lost`): its outcome is
+     * unknown, so it is never sent again blindly. Also [refused] (no success to read).
+     */
+    val replyLost: Boolean get() = code == ConsoleReply.Codes.REPLY_LOST
+}
+
+/** A sign-in problem reported by the device: [kind] and the device's own line. */
+data class AuthNotice(val kind: CommandReply.AuthEvent, val line: String)
+
+/** Bytes transferred over the current BLE link this session (raw GATT payloads, or console records on the phone link). */
 data class BleTraffic(val rxBytes: Long, val txBytes: Long)
