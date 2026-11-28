@@ -4,13 +4,9 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com) and this project uses
 [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [3.0.0] — 2026-11-28
 
 The app now works with HardwareOne firmware 1.0 only, and can run its console over the phone link.
-
-**Not yet tested on hardware.** Everything below was written against the firmware 1.0 source and
-its documentation. The phone link code replays the firmware's own test vectors in unit tests, but
-no part of this release has run against a device yet.
 
 ### Upgrade notes
 - **Requires firmware 1.0.** This version does not work with firmware 0.99.x, and firmware 1.0
@@ -164,6 +160,14 @@ no part of this release has run against a device yet.
 - Peer file fetches no longer always end in "timed out" (the fetch was sent without `json` but its
   reply read as JSON), and the waypoint list is read again (its header carries the firmware's
   `OK: ` stamp).
+- **The phone link uses much less battery while idle.** With the link up and nothing moving, the
+  app woke the phone 20 times a second and rebuilt its status about 4 times a second. It now checks
+  once a second while idle, and reports its status only when something changed. An open console
+  alone no longer keeps the phone awake: device output arrives over Bluetooth anyway, so the app
+  holds the phone awake only for 30 seconds after it sends something (a command or an update
+  chunk). Before, a device that logs kept the phone awake all night.
+- **The widget shows the device as connected while the phone link is up**, even with the app
+  closed. It read offline a few minutes after the app closed, though the link kept running.
 
 ### Removed
 - The reply-attribution heuristics the request ids made unnecessary: serialising every request
