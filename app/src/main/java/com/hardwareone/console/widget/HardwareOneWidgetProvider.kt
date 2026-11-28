@@ -10,6 +10,7 @@ import android.view.View
 import android.widget.RemoteViews
 import com.hardwareone.console.MainActivity
 import com.hardwareone.console.R
+import com.hardwareone.console.pipe.PhonePipe
 
 /**
  * Home-screen / lock-screen widget: a connection dot, the device name, and a configurable set of
@@ -92,10 +93,33 @@ class HardwareOneWidgetProvider : AppWidgetProvider() {
                 if (!firmware.isNullOrEmpty()) putString("firmware", firmware)
                 apply()
             }
+            renderAll(context)
+        }
+
+        /** Re-render every placed widget from what is stored and the phone link's live state. */
+        fun renderAll(context: Context) {
             val manager = AppWidgetManager.getInstance(context)
             for (id in manager.getAppWidgetIds(ComponentName(context, HardwareOneWidgetProvider::class.java))) {
                 render(context, manager, id)
             }
+        }
+
+        @Volatile private var lastLinkUp: Boolean? = null
+
+        /** The phone link is up: the pipe service runs and its session with the device is ready. */
+        private fun linkUp(): Boolean = PhonePipe.state.value.let { it.running && it.stats.stage == "ready" }
+
+        /**
+         * Called by [com.hardwareone.console.pipe.PhonePipeService] whenever it publishes. The phone
+         * link runs in that service, not in the app's screens, so without this the widget heard
+         * about the device only while the app was open and read offline minutes after it closed,
+         * though the device was still connected. Re-renders only when the link goes up or down.
+         */
+        fun onLinkStateChanged(context: Context) {
+            val up = linkUp()
+            if (up == lastLinkUp) return
+            lastLinkUp = up
+            renderAll(context.applicationContext)
         }
 
         fun render(context: Context, manager: AppWidgetManager, id: Int) {
@@ -118,11 +142,16 @@ class HardwareOneWidgetProvider : AppWidgetProvider() {
             // which reads disconnected once the app process is gone (the link dies with it).
             // The phone link's console has no GATT link of ours to ask about (the device is the
             // client there), so a stale link snapshot simply reads offline.
-            val reallyConnected = when {
+            val consoleConnected = when {
                 !stale -> connected
                 viaLink -> false
                 else -> address?.let { isGattConnected(context, it) } ?: false
             }
+            // The phone link is a connection in its own right: its service keeps the device
+            // connected with the app's screens closed. Read live from this process (a fresh process
+            // reads it down until the service publishes again), so it never goes stale.
+            val linkOnly = !consoleConnected && linkUp()
+            val reallyConnected = consoleConnected || linkOnly
             fun on(key: String) = fieldEnabled(context, id, FIELDS.first { it.key == key })
 
             val views = RemoteViews(context.packageName, R.layout.widget_hardwareone)
@@ -137,7 +166,7 @@ class HardwareOneWidgetProvider : AppWidgetProvider() {
             // Line-1 status word. The green dot conveys "connected", so when battery is off we blank it.
             val status = when {
                 !reallyConnected -> "offline"
-                on("battery") && hasBattery && battery >= 0 -> "$battery%" + if (charging) " charging" else ""
+                on("battery") && !linkOnly && hasBattery && battery >= 0 -> "$battery%" + if (charging) " charging" else ""
                 on("battery") -> "connected"
                 else -> ""
             }
@@ -147,7 +176,7 @@ class HardwareOneWidgetProvider : AppWidgetProvider() {
             // Line-2 detail fields. Connected-only fields drop when offline; "updated" stays so you can
             // see how old the reading is.
             val details = buildList {
-                if (reallyConnected && on("voltage") && voltage > 0f) add(String.format("%.2fV", voltage))
+                if (consoleConnected && on("voltage") && voltage > 0f) add(String.format("%.2fV", voltage))
                 if (reallyConnected && on("firmware") && firmware != null) add("fw $firmware")
                 if (on("updated") && updated != null) add("updated $updated")
             }.joinToString("  ·  ")
@@ -159,8 +188,9 @@ class HardwareOneWidgetProvider : AppWidgetProvider() {
             // unlock first, which is the right security behavior). FLAG_UPDATE_CURRENT so the extra
             // tracks the current connection state; a per-id request code keeps widgets distinct.
             val open = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // With only the link up, the tap still asks the app to open the console over it.
             if (!reallyConnected && address != null) open.putExtra(MainActivity.EXTRA_CONNECT_ADDRESS, address)
-            if (!reallyConnected) open.putExtra(MainActivity.EXTRA_CONNECT_LINK, true)
+            if (!consoleConnected) open.putExtra(MainActivity.EXTRA_CONNECT_LINK, true)
             val pi = PendingIntent.getActivity(
                 context, id, open,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,

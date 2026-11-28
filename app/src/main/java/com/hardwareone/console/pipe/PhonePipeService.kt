@@ -26,6 +26,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.hardwareone.console.MainActivity
+import com.hardwareone.console.widget.HardwareOneWidgetProvider
 import com.hardwareone.console.R
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
@@ -149,6 +150,7 @@ class PhonePipeService : Service() {
             }
             postResumeNotification(this)
         }
+        HardwareOneWidgetProvider.onLinkStateChanged(this)
         super.onDestroy()
     }
 
@@ -163,6 +165,7 @@ class PhonePipeService : Service() {
                 relayEnabled = s.relayEnabled,
             )
         }
+        HardwareOneWidgetProvider.onLinkStateChanged(this)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
         return START_NOT_STICKY
@@ -186,6 +189,7 @@ class PhonePipeService : Service() {
 
 
     private fun refreshNotification() {
+        HardwareOneWidgetProvider.onLinkStateChanged(this)
         val text = PhonePipe.summary(PhonePipe.state.value)
         if (text == lastNotificationText) return
         lastNotificationText = text
